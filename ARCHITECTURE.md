@@ -1,0 +1,220 @@
+# Architecture
+
+This document is aimed at someone opening the project for the first time. It explains
+*why* the code is organised the way it is, walks through the simulation pipeline
+end-to-end with the formulas involved, and is explicit about where the science is
+exact versus where it's a deliberate, documented approximation.
+
+## Two layers, one boundary
+
+```
+animal_vision/
+  core/   <-  pure NumPy, zero GUI imports
+  gui/    <-  PySide6, imports core/ but never the reverse
+```
+
+Everything that determines *what colour comes out* lives in `animal_vision/core/` and
+has no dependency on PySide6. Everything in `animal_vision/gui/` is just plumbing:
+turning slider positions into a call to `core.simulate.VisionModel`, and turning the
+resulting numpy array into a `QPixmap`. This split is what would let a future web
+front-end (Flask/FastAPI + a JS frontend, say) reuse the exact same engine without
+touching a line of colour-science code - `core/` was written with that reuse in mind
+from the start, even though only the desktop GUI exists today.
+
+## The pipeline, end to end
+
+```
+sRGB image (uint8)
+    |  gamma decode
+    v
+linear-light RGB
+    |  spectral.ReflectanceModel   (per pixel/colour)
+    v
+estimated reflectance spectrum, 300-700nm
+    |  x cone sensitivity x illuminant, integrated  (simulate.VisionModel)
+    v
+raw cone quantum catches (one number per cone type)
+    |  divide by each cone's catch for a perfect white patch
+    v
+white-normalised cone catches  (this is the "0..1, 1.0 = white" scale)
+    |  sort by wavelength, assign to R/G/B                (simulate._build_display_weights)
+    v
+display linear RGB
+    |  auto-exposure, clip, gamma encode
+    v
+sRGB image (uint8)
+```
+
+Each stage is a separate, independently-testable piece. Sections below walk through
+each one.
+
+### 1. Wavelength grid (`core/cmf.py`)
+
+Everything operates on a shared grid: 300-700nm in 5nm steps (81 samples). 300nm
+covers below the shortest cone in any bundled preset (honeybee UV at 344nm); 700nm
+covers above the longest (bird LWS at 563nm, human L at 560nm) with margin.
+
+### 2. Colour matching functions & illuminant (`core/cmf.py`)
+
+To relate a wavelength-indexed spectrum to a human-meaningful colour (so we can figure
+out *which* spectrum a given sRGB pixel most plausibly represents), we need the CIE
+1931 standard observer curves (`x̄, ȳ, z̄`). Rather than embedding a 1nm tabulated data
+file (a classic source of silent transcription bugs), we use the closed-form
+multi-lobe Gaussian fit from:
+
+> Wyman, C., Sloan, P-P., & Shirley, P. (2013). *Simple Analytic Approximations to the
+> CIE XYZ Color Matching Functions.* Journal of Computer Graphics Techniques, 2(2).
+
+This fit is accurate to within the measurement noise between different human
+observers in the original CIE data (see the paper's Table 2), so it's not a meaningful
+source of error here.
+
+For the illuminant, rather than transcribing a D65 table, `planckian_illuminant()`
+computes actual Planck's law blackbody radiation at 6504K (D65's correlated colour
+temperature). D65 isn't a true blackbody, but across our 300-700nm range the shapes
+are close, and since the illuminant is only ever used in *relative* (normalised-to-
+white) form in this pipeline, the remaining difference washes out almost entirely.
+This trade-off (closed-form approximation over a hand-copied table) is deliberate:
+it's reproducible from first principles and impossible to typo.
+
+`SRGB_TO_XYZ_D65` and `D65_WHITE_XYZ` *are* the standard, exact IEC 61966-2-1
+constants - those are used as-is, no approximation.
+
+### 3. Cone sensitivity curves (`core/cones.py`)
+
+Each cone type is described by exactly one number: its peak sensitivity wavelength
+(`lambda_max`). `govardovskii_template()` turns that into a full sensitivity curve
+using the visual pigment nomogram from:
+
+> Govardovskii, V. I., Fyhrquist, N., Reuter, T., Kuzmin, D. G., & Donner, K. (2000).
+> *In search of the visual pigment template.* Visual Neuroscience, 17, 509-528.
+
+This is the standard tool the visual-ecology field uses to generate a plausible
+sensitivity curve for a species whose exact curve hasn't been measured, but whose
+peak wavelength has (from electrophysiology or genetics). It's what lets this app
+support literally any `lambda_max` a user drags a slider to, not just the handful of
+fully-characterised species. The constants in the code were cross-checked against the
+open-source `pavo` R package's `sensmodel()` (`R/sensmodel.R`), which is widely used
+in visual ecology research and itself implements the Govardovskii formula.
+
+### 4. Reflectance estimation (`core/spectral.py`) - the "camera didn't record UV" problem
+
+A camera sensor collapses an entire spectrum down to three broadband (R, G, B)
+numbers. To ask "what would a UV-sensitive cone make of this pixel?" we first need
+*some* full spectrum to feed it - one photo pixel is compatible with infinitely many
+different underlying reflectance spectra (this is the standard colour-science idea of
+*metamerism*).
+
+`ReflectanceModel` picks, among all reflectance spectra consistent with the pixel's
+XYZ tristimulus value, the smoothest one (minimum second-derivative / curvature
+energy). This is solved once, in closed form, as a constrained quadratic minimisation:
+
+```
+minimise   (1/2) r^T Q r          (r = reflectance spectrum, Q = curvature penalty)
+subject to A r = b                (b = target XYZ under our illuminant)
+```
+
+via the KKT (Lagrange multiplier) linear system
+
+```
+[ Q   A^T ] [ r  ]   [ 0 ]
+[ A   0   ] [ mu ] = [ b ]
+```
+
+Because this is linear, the whole thing reduces to one fixed matrix `W` (shape
+`(81, 3)`), precomputed once: `r = W @ b`. Reconstructing the reflectance behind any
+pixel is then just a `(81,3) @ (3,)` matrix-vector product - fast enough to run on
+every pixel of a photo without a lookup table.
+
+**Why curvature (`Q`) and not smaller values, or flatness?** A pure curvature penalty
+has a 2-dimensional null space (constant and linear-ramp spectra have zero curvature),
+which means the *unconstrained* directions the solver is free to use are exactly
+"gentle overall brightness/tilt" - a physically reasonable "shape" for a natural
+reflectance curve - rather than being clamped falsely flat.
+
+**The UV problem, honestly.** The CIE curves are ~0 below ~380nm, so the region
+300-400nm is essentially *unconstrained* by the fit - the solver just continues
+whatever curvature trend it was on. For strongly saturated colours this occasionally
+overshoots into implausibly high or low "UV reflectance". Since a photo has *zero*
+real information there regardless, `reflectance_from_linear_rgb()` deliberately holds
+the curve flat below 400nm (repeats the reconstructed value at 400nm) rather than
+letting the extrapolation invent a trend. This is a conservative choice, not a
+"correction" - it avoids asserting detail the data doesn't support. See
+`test_spectral.py::test_sub_400nm_is_held_flat`.
+
+### 5. Cone catches (`core/simulate.py`)
+
+Given a reflectance spectrum `r(λ)`, illuminant `E(λ)`, and a cone's sensitivity
+`S(λ)`, the classic photoreceptor "quantum catch" is:
+
+```
+catch = sum over λ of  r(λ) * E(λ) * S(λ) * Δλ
+```
+
+`VisionModel` precomputes `E(λ) * S(λ) * Δλ` once per cone (a `(81, k)` matrix) so
+that, for a batch of pixels, this becomes one matrix multiply: `catches = R @ M`. Each
+cone's catch is then divided by the catch a perfect white reflector would produce
+(a simple von-Kries-style white balance), so "1.0" consistently means "as bright as a
+white surface, for this cone" regardless of which wavelength that cone is tuned to.
+
+### 6. Cone catches -> display RGB (`core/simulate.py::_build_display_weights`)
+
+A screen only has three channels, but a vision model here can have 1 (achromatopsia),
+2 (dichromats), 3 (trichromats), or 4 (tetrachromats) cones. Rather than special-case
+every preset, one rule handles all of them: **sort cones by peak wavelength, then send
+the longest to Red, the next-longest to Green, and average everything shorter into
+Blue.** For a normal human trichromat this rule alone approximately reproduces
+"normal-looking" colour (L~560nm->R, M~530nm->G, S~420nm->B), which is a nice sanity
+check that the whole pipeline is behaving.
+
+**This is a rendering choice, not a scientific claim.** It does *not* mean "this is
+what the animal experiences" - a bee's UV receptor produces a genuine, screen-
+displayable-only-as-false-colour dimension of colour a monitor fundamentally cannot
+show. What this rule *does* correctly convey is the pattern of colour *confusions* and
+*discriminations*: which real-world colours the animal's visual system can and can't
+tell apart, based on how similar their cone catches are.
+
+### 7. Auto-exposure, gamma, output
+
+A mild auto-gain (`_auto_exposure`) rescales the image so the 99.5th-percentile pixel
+lands near 1.0, capped at 4x gain and never *darkening* an image - this keeps
+dichromat/achromat presets (whose single Blue or Green channel isn't an average of
+multiple cones) from looking artificially dark purely as a side effect of the
+3-channel folding above; it's a display convenience, not a physiological claim. The
+result is clipped to `[0, 1]`, gamma-encoded back to sRGB, and rounded to `uint8`.
+
+## Performance: quantize-unique-colours, not a 3D LUT
+
+Interactive slider dragging needs the whole pipeline above to re-run fast. Rather than
+a 3D colour lookup table with trilinear interpolation (the more common approach for
+this class of problem), `VisionModel.simulate_srgb_image()` quantizes the image to a
+configurable bit depth per channel (default 6 bits = 64 levels = up to 262,144 unique
+colours), runs the (cheap, matrix-multiply-only) pipeline once per *unique quantized
+colour* via `numpy.unique(..., return_inverse=True)`, then scatters the results back
+to full resolution using the inverse index array. This sidesteps LUT interpolation
+error entirely (every unique colour gets an exact, not interpolated, answer) while
+keeping the expensive step bounded regardless of image resolution. See
+`test_simulate.py::test_quantized_matches_full_precision_closely` for the accuracy
+check against unquantized output.
+
+The GUI additionally downsamples the image for live preview (`PREVIEW_MAX_DIM = 480`)
+and only renders at full resolution once, on "Save Simulated Image As...".
+
+## Adding a new preset
+
+Add one entry to the `PRESETS` dict in `core/presets.py` - a label, a tuple of cone
+peak wavelengths (nm), a plain-language description, and a citation. Nothing else
+needs to change: the GUI, the rendering pipeline, and the tests are all
+preset-count-agnostic (`test_simulate.py` and `test_presets.py` are parametrised over
+`PRESETS`).
+
+## Known limitations / possible future work
+
+- Full-resolution rendering blocks the UI thread briefly (well under a second for a
+  typical photo in testing, but a very large image could stutter). Moving it to a
+  `QThread` would fix this without changing any of `core/`.
+- The bird/tetrachromat and dichromat rendering rules are one reasonable choice among
+  several possible false-colour mappings; a "swap which cones map to which channel"
+  option would be a natural GUI extension.
+- No project-wide packaging/installer (e.g. PyInstaller) yet for non-technical users -
+  currently requires a Python environment.

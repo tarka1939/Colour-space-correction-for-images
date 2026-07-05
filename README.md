@@ -1,1 +1,101 @@
-# test
+# Animal Vision Simulator
+
+A desktop app that simulates how other animals - and human colour-blindness variants -
+might see a photo, based on published cone photoreceptor sensitivities. Pick a built-in
+preset (dog, cat, honeybee, a tetrachromatic bird, several human colour-blindness types)
+or drag your own cone sliders to design a custom visual system from 1 to 4 cone types.
+
+(See ARCHITECTURE.md for how the simulation actually works, and this file's
+"How accurate is this?" section below for the honesty caveats.)
+
+## Features
+
+- **Built-in presets**: human trichromat baseline, protanopia, deuteranopia,
+  tritanopia, achromatopsia, dog, cat, honeybee, and a tetrachromatic bird (blue tit).
+- **Custom vision models**: choose 1-4 cone types and drag each one's peak sensitivity
+  wavelength (300-700nm) with a live-updating slider.
+- **Live preview**: the simulated image updates as you drag sliders (a fast, downsampled
+  preview - full resolution is rendered on save).
+- **Bundled sample images** so you can try the app immediately without finding your own
+  photo, plus "Open Image..." for your own files.
+- **Save Simulated Image As...** exports a full-resolution PNG/JPEG of the result.
+
+## Installation
+
+Requires Python 3.9+.
+
+```bash
+pip install -r requirements.txt
+```
+
+## Running the app
+
+```bash
+python run.py
+```
+
+(or, after `pip install -e .`, just run `animal-vision-simulator` from anywhere.)
+
+## Running the tests
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests/ -q
+```
+
+The colour-science engine (`animal_vision/core/`) has no GUI dependency and is covered
+by unit tests that don't require a display. The GUI tests use Qt's offscreen platform
+plugin and are automatically skipped if PySide6 (or a native dependency such as Linux's
+`libEGL`) isn't available in the environment.
+
+## How it works (short version)
+
+1. Convert the photo's sRGB pixels to an estimated reflectance spectrum (300-700nm).
+2. Compute how strongly each of the selected cone types would respond to that spectrum
+   under a daylight-like illuminant, using the Govardovskii et al. (2000) visual
+   pigment template to generate a sensitivity curve from just a peak wavelength.
+3. Map those cone responses back onto your screen's three (R, G, B) channels using a
+   simple, consistent rule: longest-wavelength cone -> Red, next -> Green, everything
+   shorter -> Blue.
+
+Full details, formulas, and citations are in **ARCHITECTURE.md**.
+
+## How accurate is this?
+
+This is an illustrative teaching/exploration tool, not a colorimetric measurement
+instrument. Two approximations are worth knowing about:
+
+- **Cameras don't see ultraviolet.** Bees and birds have cone types sensitive to UV
+  wavelengths a normal photo simply never recorded. For those presets, the app
+  estimates a plausible reflectance spectrum from the visible-light RGB values and
+  holds it flat below 400nm rather than inventing UV detail it has no basis for. The
+  overall colour *shifts* these presets show (e.g. bees being red-blind, or purple
+  flowers reading as pale blue-green to a bee) are real, well-documented effects of
+  the cone sensitivities involved - but any fine UV pattern on a real object (like a
+  flower's nectar guides) will not show up unless you feed the app a photo that
+  actually captured UV.
+- **Screens only have three channels.** For 4-cone (tetrachromatic) presets like the
+  bird, a real tetrachromat's colour space is inherently 4-dimensional; the app folds
+  the two shortest-wavelength cones together to fit your screen's RGB, which is a
+  rendering compromise, not a claim about how the animal actually experiences colour.
+
+## Project structure
+
+```
+animal_vision/
+  core/     colour-science engine (no GUI dependency)
+    cmf.py        CIE colour-matching functions + illuminant + sRGB<->XYZ helpers
+    cones.py      Govardovskii visual pigment template
+    presets.py    built-in animal/human vision presets
+    spectral.py   sRGB -> estimated reflectance spectrum
+    simulate.py   full pipeline: cone catches -> display RGB
+  gui/      PySide6 desktop application
+    app.py, main_window.py, widgets.py
+assets/samples/   bundled, synthetically-generated sample images
+scripts/          one-off utility scripts (e.g. regenerating sample images)
+tests/            pytest test suite
+run.py            convenience launcher
+```
+
+See **ARCHITECTURE.md** for a deeper walkthrough aimed at someone opening this
+project for the first time, and **CHANGELOG.md** for what's changed over time.
