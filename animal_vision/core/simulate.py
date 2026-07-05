@@ -7,18 +7,21 @@ Pipeline overview (see ARCHITECTURE.md for the full write-up):
         -> estimated reflectance spectrum per pixel   (spectral.ReflectanceModel)
         -> cone quantum catches per cone type          (Govardovskii sensitivity x illuminant)
         -> white-normalised catches (von Kries-style)
-        -> display linear RGB                          (generic N-cone -> RGB rule, below)
+        -> display linear RGB                          (regression-fit N-cone -> RGB map, below)
         -> auto-exposure -> sRGB image
 
-The "N-cone -> RGB" display rule is deliberately simple and uniform across every
-preset (human, animal, or custom): sort the active cones by peak wavelength, send the
-longest-wavelength cone to Red, the next-longest to Green, and fold everything shorter
-than that into Blue. This is a *false-colour rendering choice*, not a claim about how
-the animal actually experiences colour - a screen only has three channels, and several
-of the presets here (bees, birds) have visual dimensions a screen fundamentally cannot
-display (e.g. genuine ultraviolet). It does, however, generalise cleanly to any number
-of cones from 1 (full colour blindness) to 4 (tetrachromacy), which keeps the code
-uniform and lets the "custom" GUI mode use exactly the same pipeline as every preset.
+The "N-cone -> RGB" display step is a per-VisionModel-instance linear map, fit (once,
+at construction time) by ordinary least squares against a calibration set spanning the
+RGB cube: "of all linear maps from this particular set of cone catches to RGB, which
+one best reproduces true colour, on average, across a wide spread of colours?" This
+replaces an earlier, much cruder rule ("sort cones by wavelength, assign the extremes
+to R/G, average the rest into B") that looked fine on white/gray/black but produced
+large, discontinuous colour errors on ordinary saturated colours - because human L and
+M cone sensitivities overlap heavily, and naively reading them off as separate R/G
+channels destroys most of the real red-green contrast instead of reconstructing it.
+The regression-fit map is a *far* better approximation of normal colour for cone sets
+close to the human baseline, and degrades continuously (no cliff edges) as cone peaks
+move away from it - see `_fit_display_weights` and ARCHITECTURE.md section 6.
 """
 
 from __future__ import annotations
@@ -52,29 +55,51 @@ def _matches_human_baseline(sorted_cone_peaks_nm: list[float]) -> bool:
     )
 
 
-def _build_display_weights(num_cones: int) -> np.ndarray:
-    """(num_cones, 3) matrix mapping sorted (short->long) cone catches to display RGB."""
-    w = np.zeros((num_cones, 3))
-    if num_cones == 1:
-        w[0, :] = 1.0  # single receptor type -> grayscale
-        return w
-    if num_cones == 2:
-        w[0, 2] = 1.0  # shorter cone -> Blue
-        w[1, 0] = 1.0  # longer cone -> Red
-        w[1, 1] = 1.0  # longer cone -> Green
-        return w
-    if num_cones == 3:
-        w[0, 2] = 1.0  # shortest -> Blue
-        w[1, 1] = 1.0  # middle -> Green
-        w[2, 0] = 1.0  # longest -> Red
-        return w
-    # 4 or more cones: longest -> Red, second-longest -> Green, everything shorter
-    # shared evenly into Blue.
-    w[-1, 0] = 1.0
-    w[-2, 1] = 1.0
-    n_blue = num_cones - 2
-    w[: num_cones - 2, 2] = 1.0 / n_blue
-    return w
+# Calibration set used to fit each VisionModel's cone-catches -> display-RGB map.
+# A uniform grid over the linear RGB cube (rather than e.g. only primaries/gray) so the
+# fit is a good average-case reconstruction across the sort of colours real photos
+# actually contain, not just the easy achromatic axis.
+_CALIBRATION_GRID_LEVELS = 9
+_CALIBRATION_LINEAR_RGB: np.ndarray = np.stack(
+    np.meshgrid(*([np.linspace(0.0, 1.0, _CALIBRATION_GRID_LEVELS)] * 3), indexing="ij"),
+    axis=-1,
+).reshape(-1, 3)
+
+
+def _fit_display_weights(catches: np.ndarray, target_linear_rgb: np.ndarray) -> np.ndarray:
+    """Least-squares (num_cones, 3) map: catches @ W ~= target_linear_rgb, constrained so
+    a spectrally-flat (achromatic) input always maps back to itself exactly.
+
+    This is "the best linear reconstruction of true colour available from only these
+    cone catches" - for cone sets at or near the human baseline that's a close-to-exact
+    reconstruction (three catches really can recover three colour channels); for
+    dichromats, or cone sets shifted far from human, the fit necessarily collapses some
+    real colour distinctions, which is the correct scientific behaviour (that collapsing
+    *is* the simulated colour confusion), rather than an ad hoc rule smuggling in the
+    same collapse via a different, less accurate mechanism.
+
+    Every cone's catch is already white-normalised to 1.0 (see `_white_catch` in
+    `VisionModel.__init__`), so a grey/white/black input always produces an identical
+    catch value on every cone (e.g. all-0.5 for mid-grey). Preserving that exactly is
+    important - real photos are full of near-neutral colours (skies, walls, skin) where
+    even a small unconstrained-regression tint would be an obvious, ugly artefact - and
+    it costs nothing scientifically, since "does this vision system see grey as grey"
+    isn't in question for any of the presets here. We enforce it as an exact linear
+    equality constraint (each output column's weights must sum to 1) rather than just
+    hoping the unconstrained fit happens to land there.
+    """
+    num_cones = catches.shape[1]
+    gram = catches.T @ catches + 1e-8 * np.eye(num_cones)
+    gram_inv = np.linalg.inv(gram)
+    ones_k = np.ones(num_cones)
+    denom = float(ones_k @ gram_inv @ ones_k)
+
+    weights = np.zeros((num_cones, 3))
+    for j in range(3):
+        unconstrained = gram_inv @ (catches.T @ target_linear_rgb[:, j])
+        correction = (ones_k @ unconstrained - 1.0) / denom
+        weights[:, j] = unconstrained - correction * (gram_inv @ ones_k)
+    return weights
 
 
 def _auto_exposure(linear_rgb: np.ndarray, percentile: float = 99.5, max_gain: float = 4.0) -> np.ndarray:
@@ -110,7 +135,8 @@ class VisionModel:
         white_catch = np.ones(N_WAVELENGTHS) @ self.integration_matrix  # (k,)
         self._white_catch = np.where(white_catch <= 1e-12, 1.0, white_catch)
 
-        self._display_weights = _build_display_weights(self.num_cones)  # (k, 3)
+        calibration_catches = self.cone_catches_from_linear_rgb(_CALIBRATION_LINEAR_RGB)
+        self._display_weights = _fit_display_weights(calibration_catches, _CALIBRATION_LINEAR_RGB)  # (k, 3)
         self.is_human_baseline = _matches_human_baseline(self.cone_peaks_nm)
 
     def cone_catches_from_linear_rgb(self, linear_rgb: np.ndarray) -> np.ndarray:
