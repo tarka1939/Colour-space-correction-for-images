@@ -15,7 +15,7 @@ animal_vision/
 
 Everything that determines *what colour comes out* lives in `animal_vision/core/` and
 has no dependency on PySide6. Everything in `animal_vision/gui/` is just plumbing:
-turning slider positions into a call to `core.simulate.VisionModel`, and turning the
+turning spectrum-bar pin positions into a call to `core.simulate.VisionModel`, and turning the
 resulting numpy array into a `QPixmap`. This split is what would let a future web
 front-end (Flask/FastAPI + a JS frontend, say) reuse the exact same engine without
 touching a line of colour-science code - `core/` was written with that reuse in mind
@@ -92,7 +92,7 @@ using the visual pigment nomogram from:
 This is the standard tool the visual-ecology field uses to generate a plausible
 sensitivity curve for a species whose exact curve hasn't been measured, but whose
 peak wavelength has (from electrophysiology or genetics). It's what lets this app
-support literally any `lambda_max` a user drags a slider to, not just the handful of
+support literally any `lambda_max` a user drags a pin to, not just the handful of
 fully-characterised species. The constants in the code were cross-checked against the
 open-source `pavo` R package's `sensmodel()` (`R/sensmodel.R`), which is widely used
 in visual ecology research and itself implements the Govardovskii formula.
@@ -174,6 +174,19 @@ show. What this rule *does* correctly convey is the pattern of colour *confusion
 *discriminations*: which real-world colours the animal's visual system can and can't
 tell apart, based on how similar their cone catches are.
 
+### 6b. The human baseline is a special case, on purpose
+
+`VisionModel` checks whether the requested cone peaks match the `human_trichromat`
+preset (within 0.5nm) and, if so, skips steps 4-7 entirely and returns the input image
+byte-for-byte unchanged (`VisionModel.is_human_baseline`). Every other preset
+legitimately goes through the approximate reflectance-reconstruction and cone-catch
+pipeline above, which is good-but-not-perfect by design (see section 4's honesty note).
+Running the *reference* case through that same lossy round-trip would introduce
+spurious colour drift purely from the approximation - visible, for example, as a
+slightly-off-colour "unchanged" baseline image - which defeats the point of having a
+fixed reference point for every other preset to be compared against. See
+`test_simulate.py::test_human_baseline_is_an_exact_passthrough`.
+
 ### 7. Auto-exposure, gamma, output
 
 A mild auto-gain (`_auto_exposure`) rescales the image so the 99.5th-percentile pixel
@@ -185,7 +198,7 @@ result is clipped to `[0, 1]`, gamma-encoded back to sRGB, and rounded to `uint8
 
 ## Performance: quantize-unique-colours, not a 3D LUT
 
-Interactive slider dragging needs the whole pipeline above to re-run fast. Rather than
+Interactive pin dragging needs the whole pipeline above to re-run fast. Rather than
 a 3D colour lookup table with trilinear interpolation (the more common approach for
 this class of problem), `VisionModel.simulate_srgb_image()` quantizes the image to a
 configurable bit depth per channel (default 6 bits = 64 levels = up to 262,144 unique
@@ -218,3 +231,9 @@ preset-count-agnostic (`test_simulate.py` and `test_presets.py` are parametrised
   option would be a natural GUI extension.
 - No project-wide packaging/installer (e.g. PyInstaller) yet for non-technical users -
   currently requires a Python environment.
+- Structural colour / iridescence (angle-dependent thin-film interference, as in many
+  starlings, hummingbirds, and beetles) is not modelled at all - the whole pipeline
+  assumes a single, viewing-angle-independent reflectance spectrum per pixel, which a
+  flat photo simply cannot contradict. Simulating iridescence would require input data
+  this app doesn't take today (e.g. multiple photos of the same subject from different
+  angles/lighting), not just a different colour transform.

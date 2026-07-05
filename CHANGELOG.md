@@ -3,6 +3,29 @@
 All notable changes to this project are recorded here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased] - 2026-07-06
+
+### Changed
+
+- Replaced the one-slider-per-cone control with a single interactive spectrum bar
+  (`ConeWavelengthBar`) below the before/after image panes: each cone is a draggable
+  pin positioned directly on a 300-700nm gradient, similar to a hue-picker widget.
+- The "Human (normal trichromat)" baseline preset is now a pixel-perfect passthrough
+  of the original photo (`VisionModel.is_human_baseline`), instead of running through
+  the same approximate reflectance/cone-catch pipeline as every other preset. That
+  pipeline is good-but-not-perfect by design, which meant the baseline - meant to be
+  the fixed reference point - was visibly drifting from the original for no good
+  reason. See ARCHITECTURE.md section 6b.
+- Default startup image is now the garden scene (previously whichever sample sorted
+  first alphabetically).
+
+### Added
+
+- README note distinguishing this app's UV-extrapolation limitation from structural
+  colour / iridescence (e.g. glossy starlings), which is a different, out-of-scope
+  phenomenon this app cannot simulate from a single photo.
+- Tests for the baseline passthrough behaviour and the new spectrum-bar widget.
+
 ## [0.1.0] - 2026-07-05
 
 Initial version of the Animal Vision Simulator desktop app.

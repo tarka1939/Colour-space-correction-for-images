@@ -13,8 +13,10 @@ or drag your own cone sliders to design a custom visual system from 1 to 4 cone 
 - **Built-in presets**: human trichromat baseline, protanopia, deuteranopia,
   tritanopia, achromatopsia, dog, cat, honeybee, and a tetrachromatic bird (blue tit).
 - **Custom vision models**: choose 1-4 cone types and drag each one's peak sensitivity
-  wavelength (300-700nm) with a live-updating slider.
-- **Live preview**: the simulated image updates as you drag sliders (a fast, downsampled
+  wavelength (300-700nm) as a pin on an interactive spectrum bar beneath the preview -
+  the same direct-manipulation idea as a hue picker in an image editor, but positioned
+  by wavelength.
+- **Live preview**: the simulated image updates as you drag a pin (a fast, downsampled
   preview - full resolution is rendered on save).
 - **Bundled sample images** so you can try the app immediately without finding your own
   photo, plus "Open Image..." for your own files.
@@ -63,8 +65,26 @@ Full details, formulas, and citations are in **ARCHITECTURE.md**.
 ## How accurate is this?
 
 This is an illustrative teaching/exploration tool, not a colorimetric measurement
-instrument. Two approximations are worth knowing about:
+instrument. A few things are worth knowing about:
 
+- **The "Human (normal trichromat)" baseline is shown unmodified.** It's the photo
+  exactly as it already is - which is correct, since an ordinary sRGB photo is by
+  definition how a normal human already sees the scene. There's nothing to simulate
+  for that one preset; it exists as the fixed reference point every other preset is
+  a genuine difference *from*. (Nudging any pin even slightly off the baseline switches
+  to the real, approximate pipeline described below - see ARCHITECTURE.md if you're
+  curious why an untouched baseline needs a special case at all.)
+- **Structural colour / iridescence is out of scope.** Some animals (many starlings,
+  grackles, mynas, hummingbirds, beetles) look almost black under flat lighting but
+  flash vivid, saturated colour from a different angle or under a flash - that's
+  thin-film interference in the feather/exoskeleton structure, and it depends on the
+  *geometry* of lighting and viewing angle, not on which wavelengths the object
+  reflects. A single photo only ever captures one angle/lighting combination, so no
+  amount of recolouring math can recover the "hidden" iridescent colours from it -
+  that information was never captured in the first place. This is a different
+  limitation from the UV one below: UV is about a receptor seeing wavelengths a camera
+  didn't record; iridescence is about all viewers (human or animal) needing information
+  a flat photo structurally cannot contain.
 - **Cameras don't see ultraviolet.** Bees and birds have cone types sensitive to UV
   wavelengths a normal photo simply never recorded. For those presets, the app
   estimates a plausible reflectance spectrum from the visible-light RGB values and
