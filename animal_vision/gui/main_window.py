@@ -1,15 +1,15 @@
-"""Main application window: preset/slider controls on the left, before/after image panes
-on the right.
+"""Main application window: preset controls on the left, before/after image panes on
+the right, and a spectrum bar with draggable cone pins running underneath both.
 
 Design notes
 ------------
 - The colour-science work (everything in `animal_vision.core`) is completely GUI-free;
   this window just wires user input to `VisionModel` and displays the result. That
   separation is what would let a future web front-end reuse the same engine.
-- Interactive slider dragging recomputes a *downsampled* preview only (fast); "Save
-  Simulated Image As..." re-renders at full resolution once, on demand.
-- Moving any slider (or changing the cone count) switches the app into "custom" mode -
-  a named preset is just a convenient starting point for the sliders, not a locked mode.
+- Interactive dragging recomputes a *downsampled* preview only (fast); "Save Simulated
+  Image As..." re-renders at full resolution once, on demand.
+- Moving a pin (or changing the cone count) switches the app into "custom" mode - a
+  named preset is just a convenient starting point, not a locked mode.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 
 from animal_vision.core.presets import DEFAULT_PRESET_KEY, MAX_CUSTOM_CONES, MIN_CUSTOM_CONES, PRESETS
 from animal_vision.core.simulate import VisionModel
-from animal_vision.gui.widgets import ConeCountSpinBox, ConeSliderRow, ImagePane
+from animal_vision.gui.widgets import ConeCountSpinBox, ConeWavelengthBar, ImagePane
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLES_DIR = os.path.join(REPO_ROOT, "assets", "samples")
@@ -48,7 +48,7 @@ SAMPLES_DIR = os.path.join(REPO_ROOT, "assets", "samples")
 PREVIEW_MAX_DIM = 480
 PREVIEW_QUANTIZE_BITS = 5
 FULL_RENDER_QUANTIZE_BITS = 7
-SLIDER_DEBOUNCE_MS = 120
+DRAG_DEBOUNCE_MS = 80
 
 
 def _downsample_for_preview(image: np.ndarray, max_dim: int = PREVIEW_MAX_DIM) -> np.ndarray:
@@ -64,12 +64,11 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Animal Vision Simulator")
-        self.resize(1180, 760)
+        self.resize(1180, 820)
 
         self.original_rgb: np.ndarray | None = None
         self.preview_rgb: np.ndarray | None = None
         self.current_preset_key: str | None = DEFAULT_PRESET_KEY
-        self.cone_sliders: list[ConeSliderRow] = []
         self._sample_paths: list[str] = []
 
         self._update_timer = QTimer(self)
@@ -125,9 +124,13 @@ class MainWindow(QMainWindow):
         self.preset_combo = QComboBox()
         for key, preset in PRESETS.items():
             self.preset_combo.addItem(preset.label, userData=key)
-        self.preset_combo.addItem("Custom (drag sliders below)", userData="custom")
+        self.preset_combo.addItem("Custom (drag pins below)", userData="custom")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_combo_changed)
         model_layout.addWidget(self.preset_combo)
+
+        self.cone_count_spin = ConeCountSpinBox(MIN_CUSTOM_CONES, MAX_CUSTOM_CONES, 3)
+        self.cone_count_spin.valueChanged.connect(self._on_cone_count_changed)
+        model_layout.addWidget(self.cone_count_spin)
 
         self.description_label = QLabel("")
         self.description_label.setWordWrap(True)
@@ -135,21 +138,6 @@ class MainWindow(QMainWindow):
         model_layout.addWidget(self.description_label)
 
         left_layout.addWidget(model_group)
-
-        # -- Cone sliders ------------------------------------------------------------
-        cones_group = QGroupBox("Cone peak wavelengths")
-        cones_layout = QVBoxLayout(cones_group)
-
-        self.cone_count_spin = ConeCountSpinBox(MIN_CUSTOM_CONES, MAX_CUSTOM_CONES, 3)
-        self.cone_count_spin.valueChanged.connect(self._on_cone_count_changed)
-        cones_layout.addWidget(self.cone_count_spin)
-
-        self.sliders_container = QWidget()
-        self.sliders_layout = QVBoxLayout(self.sliders_container)
-        self.sliders_layout.setContentsMargins(0, 0, 0, 0)
-        cones_layout.addWidget(self.sliders_container)
-
-        left_layout.addWidget(cones_group)
 
         # -- Rendering options ---------------------------------------------------
         options_group = QGroupBox("Rendering")
@@ -180,16 +168,28 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(image_group)
         left_layout.addStretch(1)
 
-        # -- Image panes ------------------------------------------------------------
+        # -- Image panes + spectrum bar --------------------------------------------
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
         splitter = QSplitter(Qt.Horizontal)
         self.original_pane = ImagePane("Original (human-visible)")
         self.simulated_pane = ImagePane("Simulated")
         splitter.addWidget(self.original_pane)
         splitter.addWidget(self.simulated_pane)
         splitter.setSizes([1, 1])
+        right_layout.addWidget(splitter, stretch=1)
+
+        cone_bar_group = QGroupBox("Cone peak wavelengths - drag a pin to move that cone")
+        cone_bar_layout = QVBoxLayout(cone_bar_group)
+        self.cone_bar = ConeWavelengthBar([420.0, 530.0, 560.0])
+        self.cone_bar.valuesChanged.connect(self._on_cone_bar_changed)
+        cone_bar_layout.addWidget(self.cone_bar)
+        right_layout.addWidget(cone_bar_group)
 
         root_layout.addWidget(left_scroll)
-        root_layout.addWidget(splitter, stretch=1)
+        root_layout.addWidget(right_panel, stretch=1)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("Open an image or pick a bundled sample to begin.")
@@ -202,31 +202,7 @@ class MainWindow(QMainWindow):
             name = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
             self.sample_combo.addItem(name)
 
-    # -- Preset / slider wiring ---------------------------------------------------
-
-    def _rebuild_sliders(self, cone_peaks_nm: list[float]) -> None:
-        while self.sliders_layout.count():
-            item = self.sliders_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
-        self.cone_sliders = []
-
-        labels = self._labels_for(len(cone_peaks_nm))
-        for label, peak in zip(labels, cone_peaks_nm):
-            row = ConeSliderRow(label, peak)
-            row.valueChanged.connect(self._on_slider_changed)
-            self.sliders_layout.addWidget(row)
-            self.cone_sliders.append(row)
-
-    @staticmethod
-    def _labels_for(n: int) -> list[str]:
-        if n == 1:
-            return ["Rod"]
-        if n <= 4:
-            return ["Cone " + s for s in ["S", "M", "L", "L2"][:n]]
-        return [f"Cone {i + 1}" for i in range(n)]
+    # -- Preset / cone-bar wiring ---------------------------------------------------
 
     def _select_preset(self, key: str) -> None:
         preset = PRESETS[key]
@@ -237,7 +213,7 @@ class MainWindow(QMainWindow):
         self.preset_combo.blockSignals(False)
 
         self.cone_count_spin.set_value(min(len(preset.cone_peaks_nm), MAX_CUSTOM_CONES))
-        self._rebuild_sliders(list(preset.cone_peaks_nm))
+        self.cone_bar.set_values(list(preset.cone_peaks_nm))
         self.description_label.setText(f"{preset.description}\n\nSource: {preset.citation}")
         self._schedule_preview_update()
 
@@ -246,14 +222,14 @@ class MainWindow(QMainWindow):
         if key == "custom":
             self.current_preset_key = None
             self.description_label.setText(
-                "Custom vision model: drag the sliders below to place each cone's peak "
-                "sensitivity wavelength (300-700nm) wherever you like."
+                "Custom vision model: drag the pins on the spectrum bar below to place "
+                "each cone's peak sensitivity wavelength (300-700nm) wherever you like."
             )
             return
         self._select_preset(key)
 
     def _on_cone_count_changed(self, n: int) -> None:
-        current = [row.value() for row in self.cone_sliders]
+        current = self.cone_bar.values()
         if len(current) < n:
             extra = np.linspace(400, 600, n - len(current)).tolist()
             current = current + extra
@@ -262,10 +238,10 @@ class MainWindow(QMainWindow):
         self.current_preset_key = None
         self._set_custom_combo_selection()
         self.description_label.setText("Custom vision model.")
-        self._rebuild_sliders(current)
+        self.cone_bar.set_values(current)
         self._schedule_preview_update()
 
-    def _on_slider_changed(self) -> None:
+    def _on_cone_bar_changed(self) -> None:
         if self.current_preset_key is not None:
             self.current_preset_key = None
             self._set_custom_combo_selection()
@@ -279,13 +255,16 @@ class MainWindow(QMainWindow):
         self.preset_combo.blockSignals(False)
 
     def _current_cone_peaks(self) -> list[float]:
-        return [row.value() for row in self.cone_sliders]
+        return self.cone_bar.values()
 
     # -- Image loading & rendering -------------------------------------------------
 
     def _load_startup_image(self) -> None:
-        if self._sample_paths:
-            self._set_original_image(self._load_image_array(self._sample_paths[0]))
+        if not self._sample_paths:
+            return
+        preferred = [p for p in self._sample_paths if os.path.basename(p) == "garden_scene.png"]
+        startup_path = preferred[0] if preferred else self._sample_paths[0]
+        self._set_original_image(self._load_image_array(startup_path))
 
     @staticmethod
     def _load_image_array(path: str) -> np.ndarray:
@@ -298,12 +277,14 @@ class MainWindow(QMainWindow):
         self._recompute_preview()
 
     def _schedule_preview_update(self) -> None:
-        self._update_timer.start(SLIDER_DEBOUNCE_MS)
+        self._update_timer.start(DRAG_DEBOUNCE_MS)
 
     def _recompute_preview(self) -> None:
-        if self.preview_rgb is None or not self.cone_sliders:
+        if self.preview_rgb is None:
             return
         peaks = self._current_cone_peaks()
+        if not peaks:
+            return
         model = VisionModel(peaks)
         out = model.simulate_srgb_image(
             self.preview_rgb,
@@ -312,7 +293,8 @@ class MainWindow(QMainWindow):
         )
         self.simulated_pane.set_image(out)
         sorted_peaks = ", ".join(f"{p:.0f}nm" for p in sorted(peaks))
-        self.statusBar().showMessage(f"Cone peaks: {sorted_peaks}")
+        baseline_note = " (unmodified - this is the reference view)" if model.is_human_baseline else ""
+        self.statusBar().showMessage(f"Cone peaks: {sorted_peaks}{baseline_note}")
 
     # -- Actions ------------------------------------------------------------------
 
@@ -376,6 +358,9 @@ class MainWindow(QMainWindow):
             "<li>Colour matching functions: Wyman, Sloan &amp; Shirley (2013) analytic CIE fit</li>"
             "<li>Reflectance estimation: smoothest-metamer spectral reconstruction</li>"
             "</ul>"
+            "<p>The 'Human (normal trichromat)' baseline is shown unmodified - it "
+            "represents the photo as a normal human already sees it. Every other preset "
+            "is a genuine simulation relative to that baseline.</p>"
             "<p>See ARCHITECTURE.md in the project repository for full details, citations, "
             "and the scientific caveats (this is an illustrative simulation, not a "
             "colorimetric measurement, especially for the ultraviolet-sensitive presets).</p>",

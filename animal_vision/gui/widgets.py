@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QSpinBox, QVBoxLayout, QWidget
 
 WAVELENGTH_MIN = 300
 WAVELENGTH_MAX = 700
 
 
 def wavelength_to_rgb(wavelength_nm: float) -> tuple[int, int, int]:
-    """Approximate, purely-illustrative RGB colour for a wavelength (for slider handles/labels).
+    """Approximate, purely-illustrative RGB colour for a wavelength (for the spectrum bar/pins).
 
     Visible-range (380-700nm) portion is the well-known public-domain approximation
     commonly attributed to Dan Bruton. Below 380nm (relevant to the UV-sensitive
     presets in this app - honeybee, bird) there is of course no "real" RGB colour at
-    all; we fade to a muted violet purely so the near-UV sliders don't look dead/black.
-    This function is a UI affordance only and plays no role in the science pipeline.
+    all; we fade to a muted violet purely so the near-UV part of the bar doesn't look
+    dead/black. This function is a UI affordance only and plays no role in the science
+    pipeline.
     """
     wl = float(wavelength_nm)
 
@@ -72,61 +73,137 @@ def numpy_rgb_to_pixmap(array: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(qimage.copy())  # .copy() detaches from the numpy buffer's lifetime
 
 
-class ConeSliderRow(QWidget):
-    """One labeled slider controlling a single cone's peak wavelength (lambda-max, nm)."""
+class ConeWavelengthBar(QWidget):
+    """A single spectrum-gradient bar with one draggable "pin" per cone - like the stop
+    markers on a gradient/hue picker in a graphics editor, but positioned by wavelength
+    instead of hue.
 
-    valueChanged = Signal()
+    This replaces one-slider-per-cone: with several cones it's easier to see at a
+    glance how they're spaced across the spectrum, and dragging a pin directly on top
+    of the colours it's sensitive to is a more direct manipulation than an abstract
+    slider track.
+    """
 
-    def __init__(self, label: str, initial_nm: float, parent: QWidget | None = None):
+    valuesChanged = Signal()
+
+    _PIN_HALF_WIDTH = 7
+    _PIN_HEIGHT = 9
+    _HIT_RADIUS_PX = 14
+    _BAR_TOP_MARGIN = 26  # room for the "xxx nm" label above each pin
+    _BAR_HEIGHT = 26
+    _BAR_BOTTOM_MARGIN = 6
+
+    def __init__(self, initial_peaks_nm: list[float], parent: QWidget | None = None):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        self._peaks: list[float] = list(initial_peaks_nm)
+        self._dragging_index: int | None = None
+        self.setMinimumHeight(self._BAR_TOP_MARGIN + self._BAR_HEIGHT + self._BAR_BOTTOM_MARGIN)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
 
-        self._swatch = QLabel()
-        self._swatch.setFixedSize(18, 18)
+    # -- public API ----------------------------------------------------------------
 
-        self._name_label = QLabel(label)
-        self._name_label.setFixedWidth(64)
+    def values(self) -> list[float]:
+        return list(self._peaks)
 
-        self._slider = QSlider(Qt.Horizontal)
-        self._slider.setMinimum(WAVELENGTH_MIN)
-        self._slider.setMaximum(WAVELENGTH_MAX)
-        self._slider.setValue(int(round(initial_nm)))
-        self._slider.setSingleStep(1)
-        self._slider.setPageStep(10)
+    def set_values(self, peaks_nm: list[float]) -> None:
+        self._peaks = [float(p) for p in peaks_nm]
+        self.update()
 
-        self._value_label = QLabel(f"{int(round(initial_nm))} nm")
-        self._value_label.setFixedWidth(56)
+    # -- geometry helpers ------------------------------------------------------------
 
-        layout.addWidget(self._swatch)
-        layout.addWidget(self._name_label)
-        layout.addWidget(self._slider, stretch=1)
-        layout.addWidget(self._value_label)
+    def _bar_rect(self) -> QRectF:
+        margin = 12
+        return QRectF(margin, self._BAR_TOP_MARGIN, max(1, self.width() - 2 * margin), self._BAR_HEIGHT)
 
-        self._slider.valueChanged.connect(self._on_value_changed)
-        self._update_swatch(initial_nm)
+    def _x_for_wavelength(self, wavelength_nm: float, rect: QRectF) -> float:
+        t = (wavelength_nm - WAVELENGTH_MIN) / (WAVELENGTH_MAX - WAVELENGTH_MIN)
+        t = max(0.0, min(1.0, t))
+        return rect.left() + t * rect.width()
 
-    def _on_value_changed(self, value: int) -> None:
-        self._value_label.setText(f"{value} nm")
-        self._update_swatch(value)
-        self.valueChanged.emit()
+    def _wavelength_for_x(self, x: float, rect: QRectF) -> float:
+        t = (x - rect.left()) / rect.width() if rect.width() else 0.0
+        t = max(0.0, min(1.0, t))
+        return WAVELENGTH_MIN + t * (WAVELENGTH_MAX - WAVELENGTH_MIN)
 
-    def _update_swatch(self, wavelength_nm: float) -> None:
-        r, g, b = wavelength_to_rgb(wavelength_nm)
-        self._swatch.setStyleSheet(f"background-color: rgb({r},{g},{b}); border: 1px solid #333;")
+    # -- painting --------------------------------------------------------------------
 
-    def value(self) -> float:
-        return float(self._slider.value())
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self._bar_rect()
 
-    def set_value(self, wavelength_nm: float) -> None:
-        self._slider.blockSignals(True)
-        self._slider.setValue(int(round(wavelength_nm)))
-        self._slider.blockSignals(False)
-        self._value_label.setText(f"{int(round(wavelength_nm))} nm")
-        self._update_swatch(wavelength_nm)
+        gradient = QLinearGradient(rect.left(), 0, rect.right(), 0)
+        steps = 32
+        for i in range(steps + 1):
+            t = i / steps
+            wl = WAVELENGTH_MIN + t * (WAVELENGTH_MAX - WAVELENGTH_MIN)
+            r, g, b = wavelength_to_rgb(wl)
+            gradient.setColorAt(t, QColor(r, g, b))
+        painter.fillRect(rect, gradient)
+        painter.setPen(QPen(QColor("#333333"), 1))
+        painter.drawRect(rect)
 
-    def set_label(self, label: str) -> None:
-        self._name_label.setText(label)
+        font_metrics = QFontMetrics(painter.font())
+        for index, wavelength in enumerate(self._peaks):
+            x = self._x_for_wavelength(wavelength, rect)
+            self._draw_pin(painter, x, rect, index, font_metrics)
+
+        painter.end()
+
+    def _draw_pin(self, painter: QPainter, x: float, rect: QRectF, index: int, font_metrics: QFontMetrics) -> None:
+        top_y = rect.top()
+        triangle = QPolygonF(
+            [
+                QPointF(x - self._PIN_HALF_WIDTH, top_y - self._PIN_HEIGHT),
+                QPointF(x + self._PIN_HALF_WIDTH, top_y - self._PIN_HEIGHT),
+                QPointF(x, top_y),
+            ]
+        )
+        painter.setPen(QPen(Qt.white, 1.5))
+        painter.setBrush(QColor("#202020"))
+        painter.drawPolygon(triangle)
+
+        # A thin line through the bar makes the exact pin position readable even when
+        # the triangle handle is small.
+        painter.setPen(QPen(Qt.white, 1, Qt.DashLine))
+        painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+
+        label = f"{int(round(self._peaks[index]))}nm"
+        text_width = font_metrics.horizontalAdvance(label)
+        painter.setPen(QPen(QColor("#111111")))
+        painter.drawText(QPointF(x - text_width / 2, top_y - self._PIN_HEIGHT - 4), label)
+
+    # -- mouse interaction -------------------------------------------------------------
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        rect = self._bar_rect()
+        pos = event.position()
+        best_index, best_distance = None, self._HIT_RADIUS_PX
+        for index, wavelength in enumerate(self._peaks):
+            distance = abs(self._x_for_wavelength(wavelength, rect) - pos.x())
+            if distance <= best_distance:
+                best_distance = distance
+                best_index = index
+        self._dragging_index = best_index
+        if best_index is not None:
+            self._drag_to(pos.x(), rect)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if self._dragging_index is None:
+            return
+        self._drag_to(event.position().x(), self._bar_rect())
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        self._dragging_index = None
+
+    def _drag_to(self, x: float, rect: QRectF) -> None:
+        wavelength = round(self._wavelength_for_x(x, rect))
+        if self._peaks[self._dragging_index] == wavelength:
+            return
+        self._peaks[self._dragging_index] = wavelength
+        self.update()
+        self.valuesChanged.emit()
 
 
 class ImagePane(QWidget):
