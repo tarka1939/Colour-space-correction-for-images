@@ -66,9 +66,26 @@ _CALIBRATION_LINEAR_RGB: np.ndarray = np.stack(
 ).reshape(-1, 3)
 
 
+# Relative ridge strength for _fit_display_weights, as a fraction of the unregularised
+# Gram matrix's average eigenvalue (trace/num_cones) - see that function's docstring
+# for why this exists. Chosen empirically, and deliberately small: the visible banding
+# on the colour-wheel sample turned out to be driven mainly by the GUI's live-preview
+# colour quantisation (PREVIEW_QUANTIZE_BITS was too coarse - see main_window.py and
+# CHANGELOG.md), not primarily by this fit's gain, so this ridge no longer has to do
+# all the anti-banding work by itself and can stay light. It's kept at a small, non-zero
+# value for a narrower reason: a *user-chosen* custom cone set can be genuinely
+# near-degenerate (e.g. two pins dragged to within a few nm of each other), and an
+# unregularised fit's gain explodes in that case (measured max|W| ~300 for two peaks
+# 5nm apart), not just the mild ~7x seen near the human baseline. This ridge bounds
+# that worst case (~7x at this value) while costing very little accuracy for ordinary,
+# well-separated cone sets - see `test_display_mapping_is_a_good_reconstruction_near_the_human_baseline`
+# and `test_near_degenerate_custom_cones_do_not_blow_up_display_weights`.
+_DISPLAY_WEIGHTS_RIDGE_FRACTION = 0.001
+
+
 def _fit_display_weights(catches: np.ndarray, target_linear_rgb: np.ndarray) -> np.ndarray:
-    """Least-squares (num_cones, 3) map: catches @ W ~= target_linear_rgb, constrained so
-    a spectrally-flat (achromatic) input always maps back to itself exactly.
+    """Ridge-regularised least-squares (num_cones, 3) map: catches @ W ~= target_linear_rgb,
+    constrained so a spectrally-flat (achromatic) input always maps back to itself exactly.
 
     This is "the best linear reconstruction of true colour available from only these
     cone catches" - for cone sets at or near the human baseline that's a close-to-exact
@@ -78,6 +95,28 @@ def _fit_display_weights(catches: np.ndarray, target_linear_rgb: np.ndarray) -> 
     *is* the simulated colour confusion), rather than an ad hoc rule smuggling in the
     same collapse via a different, less accurate mechanism.
 
+    **Why ridge-regularised, not plain least squares.** For cone sets close to the
+    human baseline, the three catches are highly correlated (human M and L cone
+    sensitivities overlap a lot), which makes `catches^T @ catches` ill-conditioned -
+    concretely, its smallest eigenvalue was measured at roughly 1/700th of its largest
+    for the baseline cones. Plain least squares "solves" this by using huge, opposite-
+    signed coefficients (measured up to ~7x gain, and up to ~300x for a user-chosen
+    custom cone set with two peaks only a few nm apart) to amplify that nearly-redundant
+    catch back into a usable colour signal. Mathematically that's a valid best fit, but
+    it amplifies *everything* by the same factor, including small floating-point noise
+    from the reflectance solver's `[0, 1]` clipping on fully-saturated colours - so an
+    unbounded gain is a latent bug waiting for the right (or wrong) cone configuration
+    to turn it into visible banding. A small ridge penalty bounds how large any single
+    coefficient can get, at a small, deliberately-minimised cost to colour-reconstruction
+    accuracy (see `test_display_mapping_is_a_good_reconstruction_near_the_human_baseline`
+    and `test_near_degenerate_custom_cones_do_not_blow_up_display_weights`).
+
+    Note: the *visible* banding originally reported on the bundled colour-wheel sample
+    turned out to be driven mainly by a separate cause - the GUI's live-preview
+    downsampling used a colour-quantisation step (`PREVIEW_QUANTIZE_BITS` in
+    `main_window.py`) that was coarse enough to posterize smooth gradients on its own,
+    independent of this fit's gain. See CHANGELOG.md for both fixes.
+
     Every cone's catch is already white-normalised to 1.0 (see `_white_catch` in
     `VisionModel.__init__`), so a grey/white/black input always produces an identical
     catch value on every cone (e.g. all-0.5 for mid-grey). Preserving that exactly is
@@ -85,12 +124,13 @@ def _fit_display_weights(catches: np.ndarray, target_linear_rgb: np.ndarray) -> 
     even a small unconstrained-regression tint would be an obvious, ugly artefact - and
     it costs nothing scientifically, since "does this vision system see grey as grey"
     isn't in question for any of the presets here. We enforce it as an exact linear
-    equality constraint (each output column's weights must sum to 1) rather than just
-    hoping the unconstrained fit happens to land there.
+    equality constraint (each output column's weights must sum to 1), on top of the
+    ridge penalty, rather than just hoping the fit happens to land there.
     """
     num_cones = catches.shape[1]
-    gram = catches.T @ catches + 1e-8 * np.eye(num_cones)
-    gram_inv = np.linalg.inv(gram)
+    unregularised_gram = catches.T @ catches
+    ridge = _DISPLAY_WEIGHTS_RIDGE_FRACTION * (np.trace(unregularised_gram) / num_cones)
+    gram_inv = np.linalg.inv(unregularised_gram + (ridge + 1e-8) * np.eye(num_cones))
     ones_k = np.ones(num_cones)
     denom = float(ones_k @ gram_inv @ ones_k)
 

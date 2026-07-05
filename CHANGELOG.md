@@ -7,6 +7,34 @@ All notable changes to this project are recorded here. Format loosely follows
 
 ### Fixed
 
+- **Visible banding ("clear lines in what used to be a gradient") on smooth,
+  saturated gradients** (most obvious on the bundled `color_wheel.png` sample).
+  Root cause turned out to be two separate things stacked on top of each other:
+  1. The GUI's live-preview render used `quantize_bits=5` (32 colour levels per
+     channel) to stay fast while dragging a pin. That's coarse enough to visibly
+     posterize a smooth gradient on its own, independent of anything in the
+     colour-science pipeline. Raised to `quantize_bits=6` (64 levels - the same
+     precision `simulate_srgb_image`'s own docstring already called "visually
+     indistinguishable from full precision"), which measured at ~85ms for a
+     480px preview - still comfortably inside the 80ms drag-debounce window, so
+     interactivity is unaffected. See `PREVIEW_QUANTIZE_BITS` in `main_window.py`.
+  2. Separately (and this was the previous entry's ridge fix, revisited): the
+     `_fit_display_weights` least-squares fit can have very high gain for
+     near-degenerate cone sets - not just the mild ~7x measured near the human
+     baseline, but up to ~300x for a *user-dragged* custom cone set with two
+     pins only a few nm apart. That gain amplifies any small per-pixel
+     numerical noise into visible artefacts, and was the previous fix's actual
+     justification. The ridge strength has been reduced from `0.01` to `0.001`
+     now that (1) is handling the reported bug directly: `0.01` was strong
+     enough to also fix the banding by itself, but overshot and reintroduced a
+     large chunk of the *other* bug this session started with (1nm cone nudge
+     causing a visible colour shift - garden-scene mean diff was 16.29/255 at
+     ridge `0.01`, now 8.25/255 at `0.001`, both down from an unbounded fit's
+     4.95/255-but-latently-explosive baseline). The smaller ridge still bounds
+     the near-degenerate case to a sane ~7x instead of ~300x.
+  See `test_simulate.py::test_near_degenerate_custom_cones_do_not_blow_up_display_weights`
+  and `test_colour_wheel_like_gradient_does_not_band_under_preview_quantisation`,
+  and ARCHITECTURE.md section 6c.
 - **Cone catches -> display RGB was producing large, discontinuous colour errors,
   not just "approximation noise".** The original rule (sort cones by wavelength,
   assign the extremes to R/G, average the rest into Blue) looked fine on

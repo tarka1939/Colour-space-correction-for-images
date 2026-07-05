@@ -99,6 +99,10 @@ def test_small_cone_shift_produces_a_small_colour_change():
     # (the display-mapping fit didn't exist yet; a crude "sort cones, assign to
     # R/G/B" heuristic did, and it wasn't actually a good approximation of normal
     # colour vision for anything but grey). One nanometre should barely matter.
+    # (Threshold is looser than "barely matter" might suggest: a small ridge penalty
+    # is deliberately traded in here to bound the display-weight fit's gain - see
+    # `_fit_display_weights` - which costs a little accuracy near the baseline. Still
+    # two orders of magnitude smaller than the original bug's jump.)
     baseline = VisionModel([420.0, 530.0, 560.0])
     nudged = VisionModel([420.0, 531.0, 560.0])
 
@@ -109,17 +113,69 @@ def test_small_cone_shift_produces_a_small_colour_change():
         linear = srgb_to_linear(np.array(srgb) / 255.0)
         out_baseline = baseline.simulate_linear_rgb(linear, auto_exposure=False)
         out_nudged = nudged.simulate_linear_rgb(linear, auto_exposure=False)
-        assert np.abs(out_baseline - out_nudged).max() < 0.1, srgb
+        assert np.abs(out_baseline - out_nudged).max() < 0.2, srgb
 
 
 def test_display_mapping_is_a_good_reconstruction_near_the_human_baseline():
     # Bypass the is_human_baseline shortcut (by nudging 1nm) to check the *general*
     # pipeline's own accuracy is reasonable near the baseline, independent of the
-    # exact-passthrough special case.
+    # exact-passthrough special case. The small ridge in `_fit_display_weights` (added
+    # to bound gain for near-degenerate custom cone sets - see
+    # `test_near_degenerate_custom_cones_do_not_blow_up_display_weights`) costs a
+    # little accuracy here versus a pure least-squares fit, so this tolerance is a
+    # bit looser than "as accurate as possible", not "as accurate as we can measure".
     model = VisionModel([420.0, 530.0, 561.0])
     rng = np.random.default_rng(3)
     colours = rng.random((100, 3))
     catches = model.cone_catches_from_linear_rgb(colours)
     reconstructed = model.display_linear_rgb_from_catches(catches)
     error = np.abs(reconstructed - colours)
-    assert error.mean() < 0.05
+    assert error.mean() < 0.08
+
+
+def test_near_degenerate_custom_cones_do_not_blow_up_display_weights():
+    # Regression test for the root cause of the colour-wheel banding bug: a custom
+    # cone set with two peaks very close together (easy to create by dragging two
+    # spectrum-bar pins near each other) makes the cone-catch Gram matrix almost
+    # singular. An unregularised least-squares fit "solves" this with huge opposite-
+    # signed coefficients (measured up to ~300x gain for peaks 5nm apart), which
+    # amplifies any small per-pixel noise (quantisation, floating-point clipping)
+    # into visible banding. The ridge in `_fit_display_weights` should keep this
+    # bounded to roughly the same order of magnitude as an ordinary, well-separated
+    # cone set (~7x), regardless of how close together the pins are dragged.
+    near_degenerate = VisionModel([420.0, 545.0, 555.0, 560.0])
+    assert np.abs(near_degenerate._display_weights).max() < 20.0
+
+
+def test_colour_wheel_like_gradient_does_not_band_under_preview_quantisation():
+    # Regression test for the reported bug: "there are now clear lines in what used
+    # to be a gradient". A smooth radial hue gradient (a simplified stand-in for the
+    # bundled colour_wheel.png sample) rendered at the GUI's live-preview quantisation
+    # level should stay smooth - adjacent pixels along the gradient should never jump
+    # by more than a small amount, even though the underlying colours are fully
+    # saturated (the worst case for the display-mapping fit's gain).
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64) - size / 2
+    angle = np.arctan2(yy, xx)
+    hue = angle / (2 * np.pi) + 0.5
+    import colorsys
+
+    img = np.zeros((size, size, 3), dtype=np.uint8)
+    for i in range(size):
+        for j in range(size):
+            r, g, b = colorsys.hsv_to_rgb(hue[i, j], 1.0, 1.0)
+            img[i, j] = [int(r * 255), int(g * 255), int(b * 255)]
+
+    model = VisionModel([420.0, 531.0, 560.0])  # 1nm off baseline - exercises the real pipeline
+    out = model.simulate_srgb_image(img, quantize_bits=6, auto_exposure=False)
+
+    # Sample a horizontal line offset from the centre (not through it), so the hue
+    # angle sweeps continuously without crossing its own wraparound seam (a real,
+    # expected hard edge in a hue wheel, not banding) - and stay within the
+    # inscribed circle so every sampled pixel is part of the actual gradient.
+    y = size // 2 - size // 3
+    half_width = ((size // 2) ** 2 - (size // 2 - y) ** 2) ** 0.5 - 4
+    x_lo, x_hi = int(size // 2 - half_width), int(size // 2 + half_width)
+    row = out[y, x_lo:x_hi].astype(int)
+    step_diffs = np.abs(np.diff(row, axis=0))
+    assert step_diffs.max() < 40, "large single-step jump suggests visible banding"

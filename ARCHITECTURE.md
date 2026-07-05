@@ -237,6 +237,40 @@ reference view, with everything else (including a 1nm-nudged "almost baseline") 
 degrading smoothly rather than falling off a cliff. See
 `test_simulate.py::test_human_baseline_is_an_exact_passthrough`.
 
+### 6c. Bounding the fit's gain, and why banding turned out to be a different bug
+
+The least-squares fit in section 6 has a sharp edge of its own: when a cone set's
+catches are highly correlated (human M and L cones overlap a lot; two custom cones
+dragged close together on the spectrum bar overlap almost completely), the Gram
+matrix `catches^T @ catches` becomes ill-conditioned, and the unconstrained
+least-squares solution compensates with large, opposite-signed coefficients - measured
+up to ~7x for the human baseline, and up to ~300x for two custom cone peaks only 5nm
+apart. That gain amplifies *everything* passed through it, including small
+floating-point noise from the reflectance solver's `[0, 1]` clipping on fully-saturated
+colours - a latent bug that only shows up as visible banding for the right (or wrong)
+cone configuration. `_fit_display_weights` now adds a small ridge penalty
+(`_DISPLAY_WEIGHTS_RIDGE_FRACTION`) to bound this, trading a little reconstruction
+accuracy for a hard cap on worst-case gain - see
+`test_simulate.py::test_near_degenerate_custom_cones_do_not_blow_up_display_weights`.
+
+That said, when banding was actually reported on the bundled colour wheel, the ridge
+value in place at the time (`0.01`) was strong enough to fully suppress it - but
+overshot, reintroducing a smaller version of the exact "1nm nudge causes a visible
+colour shift" problem section 6 was written to fix (mean pixel diff on the garden
+scene jumped from ~5/255 to ~16/255). Investigating why led to the actual primary
+cause: the GUI's live preview (`main_window.py`) was quantizing colours to
+`quantize_bits=5` (32 levels/channel) before running them through the pipeline, purely
+for interactive speed - and that's coarse enough to visibly posterize a smooth
+gradient on its own, independent of any gain in the display-weight fit. Raising it to
+6 bits (the same precision already documented elsewhere as "visually indistinguishable
+from full precision", and still fast enough for interactive dragging) fixed the
+reported banding directly, which meant the ridge no longer needed to be strong enough
+to *also* mask it - it was lowered back down to `0.001`, just enough to keep the
+near-degenerate custom-cone case bounded. Lesson: a fitted, low-error model and a
+lossy rendering shortcut downstream of it can each look fine in isolation and still
+produce a visible artefact together - worth checking both ends before assuming either
+one is "the" bug.
+
 ### 7. Auto-exposure, gamma, output
 
 A mild auto-gain (`_auto_exposure`) rescales the image so the 99.5th-percentile pixel

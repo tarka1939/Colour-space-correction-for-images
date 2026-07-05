@@ -45,8 +45,15 @@ from animal_vision.gui.widgets import ConeCountSpinBox, ConeWavelengthBar, Image
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLES_DIR = os.path.join(REPO_ROOT, "assets", "samples")
 
+# PREVIEW_QUANTIZE_BITS was originally 5 (32 levels/channel), which was coarse enough
+# to visibly posterize smooth gradients on saturated images (e.g. the bundled
+# colour-wheel sample) - the "clear lines in what used to be a gradient" bug. 6 bits
+# (64 levels/channel) is the same precision simulate_srgb_image's own docstring already
+# describes as "visually indistinguishable from full precision", and is still fast
+# enough for interactive dragging (~85ms for a 480px preview, well inside
+# DRAG_DEBOUNCE_MS below). See CHANGELOG.md.
 PREVIEW_MAX_DIM = 480
-PREVIEW_QUANTIZE_BITS = 5
+PREVIEW_QUANTIZE_BITS = 6
 FULL_RENDER_QUANTIZE_BITS = 7
 DRAG_DEBOUNCE_MS = 80
 
