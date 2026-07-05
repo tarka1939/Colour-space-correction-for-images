@@ -157,34 +157,84 @@ cone's catch is then divided by the catch a perfect white reflector would produc
 (a simple von-Kries-style white balance), so "1.0" consistently means "as bright as a
 white surface, for this cone" regardless of which wavelength that cone is tuned to.
 
-### 6. Cone catches -> display RGB (`core/simulate.py::_build_display_weights`)
+### 6. Cone catches -> display RGB (`core/simulate.py::_fit_display_weights`)
 
 A screen only has three channels, but a vision model here can have 1 (achromatopsia),
-2 (dichromats), 3 (trichromats), or 4 (tetrachromats) cones. Rather than special-case
-every preset, one rule handles all of them: **sort cones by peak wavelength, then send
-the longest to Red, the next-longest to Green, and average everything shorter into
-Blue.** For a normal human trichromat this rule alone approximately reproduces
-"normal-looking" colour (L~560nm->R, M~530nm->G, S~420nm->B), which is a nice sanity
-check that the whole pipeline is behaving.
+2 (dichromats), 3 (trichromats), or 4 (tetrachromats) cones.
 
-**This is a rendering choice, not a scientific claim.** It does *not* mean "this is
-what the animal experiences" - a bee's UV receptor produces a genuine, screen-
-displayable-only-as-false-colour dimension of colour a monitor fundamentally cannot
-show. What this rule *does* correctly convey is the pattern of colour *confusions* and
-*discriminations*: which real-world colours the animal's visual system can and can't
-tell apart, based on how similar their cone catches are.
+**The first version of this step was a bug, not just an approximation.** It used a
+hand-picked rule - sort cones by peak wavelength, send the longest to Red, next to
+Green, average the rest into Blue - which happened to look right on white/gray/black
+(the only thing it was tested against) but was badly wrong on ordinary saturated
+colour. The reason: human L and M cone sensitivities overlap heavily (both peak in the
+green-yellow region), so reading them off directly as separate R and G channels
+destroys most of the real red-green contrast instead of reconstructing it. In practice
+this meant even a **1nm** nudge to one cone - which should be almost imperceptible -
+could flip the whole image between "looks basically normal" (if it happened to be
+exactly the hard-coded human-baseline wavelengths, which had a separate passthrough
+special-case) and "wildly discoloured" (one nanometre off, into the real but badly-
+approximating pipeline). That cliff edge is what motivated this section.
 
-### 6b. The human baseline is a special case, on purpose
+**The fix: fit the display map, don't guess it.** For each `VisionModel`, at
+construction time, `_fit_display_weights` solves a small least-squares problem: given
+a calibration set of colours spanning the RGB cube (a 9x9x9 uniform grid in linear
+RGB), find the `(num_cones, 3)` linear map from this model's cone catches to RGB that
+*best reconstructs true colour, on average, across that whole calibration set*. This
+is "the best linear approximation to identity available given only these cone
+catches" - concretely:
 
-`VisionModel` checks whether the requested cone peaks match the `human_trichromat`
-preset (within 0.5nm) and, if so, skips steps 4-7 entirely and returns the input image
-byte-for-byte unchanged (`VisionModel.is_human_baseline`). Every other preset
-legitimately goes through the approximate reflectance-reconstruction and cone-catch
-pipeline above, which is good-but-not-perfect by design (see section 4's honesty note).
-Running the *reference* case through that same lossy round-trip would introduce
-spurious colour drift purely from the approximation - visible, for example, as a
-slightly-off-colour "unchanged" baseline image - which defeats the point of having a
-fixed reference point for every other preset to be compared against. See
+```
+minimise  || catches @ W - target_rgb ||^2     over W
+```
+
+with one exact linear constraint added: every column of `W` must sum to 1, so that a
+spectrally-flat (grey/white/black) input - whose catch is identical on every cone,
+since catches are already white-normalised - always maps back to itself exactly
+(solved in closed form via a Lagrange multiplier correction to the unconstrained
+least-squares solution; see the code and
+`test_simulate.py::test_white_and_gray_and_black_are_preserved`). Without that
+constraint the fit would only get grey *approximately* right, which is a much more
+noticeable artefact than getting a rarely-seen saturated colour a bit off, since real
+photos are full of near-neutral colours (skies, walls, skin).
+
+For cone sets at or near the human baseline, three catches really can reconstruct
+three colour channels well, so the fit gives close-to-normal-looking colour. For
+dichromats, or cone sets shifted far from human (bee, bird), the fit necessarily can't
+reconstruct everything - and *that inability is the correct scientific behaviour*: it
+manifests as genuinely different colours mapping to the same or similar output, which
+is exactly the colour-confusion pattern the simulation is meant to show. That's a
+better-founded way to get the same effect than the old heuristic's arbitrary channel
+reassignment, and - critically - it varies *continuously* as cone peaks move (cone
+catches are a smooth function of peak wavelength, and both the least-squares fit and
+the constraint correction are smooth functions of the catches), so there's no more
+cliff edge: a 1nm change now produces a proportionally tiny change in the output. See
+`test_simulate.py::test_small_cone_shift_produces_a_small_colour_change`.
+
+**This is still a rendering choice, not a claim about subjective experience.** It does
+*not* mean "this is what the animal experiences" - a bee's UV receptor produces a
+genuine, screen-displayable-only-as-false-colour dimension of colour a monitor
+fundamentally cannot show, and the specific hue the fit happens to assign to a given
+real colour is somewhat arbitrary (constrained mainly by "reconstruct human colour as
+well as possible," which is an arbitrary-but-reasonable anchor, not a fact about bee
+qualia). What *is* meaningful is the pattern of colour confusions and discriminations:
+which real-world colours a given visual system's cone catches can and can't tell
+apart.
+
+### 6b. The human baseline is still a special case, on top of the fit above
+
+`VisionModel` additionally checks whether the requested cone peaks match the
+`human_trichromat` preset (within 0.5nm) and, if so, skips steps 4-7 entirely and
+returns the input image byte-for-byte unchanged (`VisionModel.is_human_baseline`).
+This is now a minor refinement rather than the load-bearing fix it used to be: even
+without it, the fitted display map above is already close to identity at the human
+baseline (mean reconstruction error under ~0.03 in linear RGB on a random colour
+sample - see `test_display_mapping_is_a_good_reconstruction_near_the_human_baseline`).
+But "close" still isn't "exact" - the Govardovskii curves aren't a perfect stand-in for
+real human cone fundamentals, the reflectance reconstruction's `[0, 1]` clipping
+introduces some error on saturated colours, and the calibration grid is finite - so the
+literal, untouched baseline is still special-cased to guarantee one pixel-perfect
+reference view, with everything else (including a 1nm-nudged "almost baseline") now
+degrading smoothly rather than falling off a cliff. See
 `test_simulate.py::test_human_baseline_is_an_exact_passthrough`.
 
 ### 7. Auto-exposure, gamma, output

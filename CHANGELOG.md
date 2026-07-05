@@ -5,6 +5,22 @@ All notable changes to this project are recorded here. Format loosely follows
 
 ## [Unreleased] - 2026-07-06
 
+### Fixed
+
+- **Cone catches -> display RGB was producing large, discontinuous colour errors,
+  not just "approximation noise".** The original rule (sort cones by wavelength,
+  assign the extremes to R/G, average the rest into Blue) looked fine on
+  white/gray/black but was badly wrong on ordinary saturated colour, because human
+  L and M cone sensitivities overlap heavily and reading them off as separate R/G
+  channels destroys most real red-green contrast. In practice a **1nm** nudge to a
+  single cone could flip the image between "looks normal" and "dramatically
+  discoloured". Replaced with `_fit_display_weights`: a per-model least-squares fit
+  of the best linear cone-catches -> RGB map over a calibration grid spanning the RGB
+  cube, constrained so grey/white/black are always reproduced exactly. This varies
+  continuously with cone peak wavelength (no more cliff edges) and is a
+  substantially better reconstruction of true colour for human-like cone sets. See
+  ARCHITECTURE.md section 6 and `test_simulate.py::test_small_cone_shift_produces_a_small_colour_change`.
+
 ### Changed
 
 - Replaced the one-slider-per-cone control with a single interactive spectrum bar
