@@ -27,7 +27,29 @@ import numpy as np
 
 from animal_vision.core.cmf import N_WAVELENGTHS, WAVELENGTH_STEP, WAVELENGTHS, linear_to_srgb, srgb_to_linear
 from animal_vision.core.cones import cone_sensitivity_matrix
+from animal_vision.core.presets import PRESETS
 from animal_vision.core.spectral import ReflectanceModel, default_reflectance_model
+
+# The "human_trichromat" preset is meant to represent a normal human's view - i.e. the
+# photo exactly as it already is, since an sRGB photo is defined relative to human
+# colour vision in the first place. Everything else in this module is an approximate
+# reconstruction (Govardovskii-fitted cone curves, an estimated reflectance spectrum,
+# a heuristic display mapping) that is deliberately good-but-not-perfect for *other*
+# cone sets. Running the human baseline through that same lossy pipeline would show
+# spurious drift purely from those approximations, which is misleading for the one
+# case that is supposed to be the fixed reference point everything else is compared
+# against. So VisionModel special-cases it: when the requested cone peaks match this
+# baseline, skip the pipeline entirely and pass the image through unchanged.
+_HUMAN_BASELINE_PEAKS_NM = tuple(sorted(PRESETS["human_trichromat"].cone_peaks_nm))
+_BASELINE_TOLERANCE_NM = 0.5
+
+
+def _matches_human_baseline(sorted_cone_peaks_nm: list[float]) -> bool:
+    if len(sorted_cone_peaks_nm) != len(_HUMAN_BASELINE_PEAKS_NM):
+        return False
+    return all(
+        abs(a - b) <= _BASELINE_TOLERANCE_NM for a, b in zip(sorted_cone_peaks_nm, _HUMAN_BASELINE_PEAKS_NM)
+    )
 
 
 def _build_display_weights(num_cones: int) -> np.ndarray:
@@ -89,6 +111,7 @@ class VisionModel:
         self._white_catch = np.where(white_catch <= 1e-12, 1.0, white_catch)
 
         self._display_weights = _build_display_weights(self.num_cones)  # (k, 3)
+        self.is_human_baseline = _matches_human_baseline(self.cone_peaks_nm)
 
     def cone_catches_from_linear_rgb(self, linear_rgb: np.ndarray) -> np.ndarray:
         """linear RGB array (..., 3) -> white-normalised cone catches (..., num_cones)."""
@@ -100,6 +123,8 @@ class VisionModel:
         return catches @ self._display_weights  # (..., 3)
 
     def simulate_linear_rgb(self, linear_rgb: np.ndarray, auto_exposure: bool = True) -> np.ndarray:
+        if self.is_human_baseline:
+            return np.clip(np.asarray(linear_rgb, dtype=np.float64), 0.0, 1.0)
         catches = self.cone_catches_from_linear_rgb(linear_rgb)
         rgb = self.display_linear_rgb_from_catches(catches)
         if auto_exposure:
@@ -124,6 +149,9 @@ class VisionModel:
         img = np.asarray(srgb_uint8)
         if img.ndim != 3 or img.shape[2] not in (3, 4):
             raise ValueError("expected an HxWx3 or HxWx4 uint8 array")
+
+        if self.is_human_baseline:
+            return img.copy()
 
         rgb = img[..., :3]
         alpha = img[..., 3:4] if img.shape[2] == 4 else None

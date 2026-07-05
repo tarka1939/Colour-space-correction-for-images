@@ -56,3 +56,34 @@ def test_simulate_image_convenience_function():
 def test_rejects_empty_cone_list():
     with pytest.raises(ValueError):
         VisionModel([])
+
+
+def test_human_baseline_is_an_exact_passthrough():
+    # The human trichromat preset is meant to represent "the photo, unmodified" - it
+    # should not pick up any drift from the approximate reflectance/cone-catch
+    # pipeline that every other preset legitimately goes through.
+    model = VisionModel(list(PRESETS["human_trichromat"].cone_peaks_nm))
+    assert model.is_human_baseline is True
+
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, size=(15, 15, 3), dtype=np.uint8)
+    out = model.simulate_srgb_image(img, quantize_bits=6)
+    assert np.array_equal(out, img)
+
+    out_unquantized = model.simulate_srgb_image(img, quantize_bits=None)
+    assert np.array_equal(out_unquantized, img)
+
+
+def test_slightly_off_baseline_is_not_treated_as_identity():
+    # A custom model that happens to be *close* to the human baseline should still
+    # run through the real pipeline, not silently snap to passthrough.
+    model = VisionModel([425.0, 530.0, 560.0])
+    assert model.is_human_baseline is False
+
+
+def test_non_baseline_presets_are_not_flagged_as_baseline():
+    for key, preset in PRESETS.items():
+        if key == "human_trichromat":
+            continue
+        model = VisionModel(list(preset.cone_peaks_nm))
+        assert model.is_human_baseline is False, key
