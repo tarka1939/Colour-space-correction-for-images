@@ -5,6 +5,51 @@ All notable changes to this project are recorded here. Format loosely follows
 
 ## [Unreleased] - 2026-07-06
 
+### Documentation
+
+- Added ARCHITECTURE.md section 4b, answering "could this simulate UV/infrared
+  vision?": UV and near-IR cone vision are the same reflected-light physics already
+  used for the honeybee preset, and extending the wavelength range (plus optionally
+  accepting real UV/IR photographs as extra input channels, instead of only ever
+  extrapolating from visible RGB) is a legitimate future upgrade - see the new
+  "Known limitations / possible future work" bullets. By contrast, thermal/pit-organ
+  "infrared vision" (pit vipers, vampire bats) senses emitted heat, not reflected
+  light, and can't be simulated from an ordinary colour photo at all without
+  fabricating a temperature from pixel colour; it would need real thermal-camera
+  input and a distinct, unrelated false-colour-by-temperature feature.
+
+### Added
+
+- **Three independent, togglable ways to make a vision system's simulated output
+  easier to read**, motivated by a simple observation: a tetrachromat's 4th cone
+  turns out to be ~99% predictable from an ordinary human trichromat's 3 catches on
+  this app's own calibration grid, so the default "faithful colour" display fit
+  (which optimises to reconstruct the *original* photo) tends to make that extra
+  cone's influence nearly invisible rather than visible. None of these invent visual
+  information a photo doesn't contain - see each one's docstring in
+  `core/simulate.py` for the honest caveats.
+  - **Display mode: "Maximize contrast"** (`VisionModel(..., display_mode="maximize_spread")`) -
+    an alternate display-weight fit (`_fit_pca_display_weights`) that spreads out a
+    cone set's *own* response variance instead of trying to reconstruct the original
+    photo's colours. A GUI dropdown next to "Faithful colour".
+  - **Cone-novelty overlay** (`VisionModel.novelty_signal_from_linear_rgb` /
+    `simulate_novelty_overlay_srgb_image`) - isolates and exaggerates (±2.5σ,
+    amber/violet false-colour heatmap) the part of a cone set's response that a
+    standard human trichromat's 3 cones can't already predict, via a small
+    per-model regression fit against a fixed human-trichromat reference. The closest
+    thing to "what does the extra/shifted cone actually contribute" this pipeline
+    can honestly compute. A GUI checkbox swaps the "Simulated" pane to this view.
+  - **Independent per-channel contrast stretch / saturation boost**
+    (`stretch_contrast_per_channel`, `boost_saturation`) - cheap, general-purpose
+    post-processing (a GUI checkbox + slider) that makes whatever colour variation
+    is already present in the displayed image easier to see. Unlike the existing
+    shared-gain `_auto_exposure`, the per-channel stretch can also reveal subtle
+    tints, not just overall dimness.
+  - All three are off by default and composable with each other; the human-baseline
+    passthrough is unaffected by the contrast/saturation flags, and explicitly opts
+    out of its own passthrough when "Maximize contrast" is selected (since showing
+    something other than the unmodified photo is the whole point of that mode).
+
 ### Fixed
 
 - **Visible banding ("clear lines in what used to be a gradient") on smooth,

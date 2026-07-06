@@ -142,6 +142,57 @@ letting the extrapolation invent a trend. This is a conservative choice, not a
 "correction" - it avoids asserting detail the data doesn't support. See
 `test_spectral.py::test_sub_400nm_is_held_flat`.
 
+### 4b. Extending further: UV and near-IR cones vs. thermal "IR vision"
+
+A natural question once UV cones exist (the honeybee preset) is whether the same
+approach extends to infrared, and how far the wavelength range could be pushed in
+either direction. The answer splits into two genuinely different cases.
+
+**UV and near-IR reflectance vision are the same physics, just more wavelength
+range.** A handful of real animals (goldfish, some birds, mosquitofish) have a
+receptor tuned slightly past human red, out toward ~750nm. That's still ordinary
+reflected-light vision - a photon bounces off a surface and a cone catches it -
+governed by the exact same Govardovskii template and cone-catch integration already
+used for the honeybee's 344nm UV cone. Supporting it would mean extending
+`WAVELENGTH_MIN`/`WAVELENGTH_MAX` past the current 300-700nm range (and re-checking
+that the Wyman/Sloan/Shirley CMF fit stays sane a bit further out - the CIE curves are
+already ~0 near 700nm, so this should be a mild extrapolation, structurally the same
+situation as the existing sub-400nm UV case). The same input-data ceiling applies
+symmetrically: an ordinary sRGB photo has *zero* real information past ~700nm either,
+for the same reason it has none below ~400nm (the camera's IR-cut filter blocks it,
+mirroring the UV-cut behaviour discussed above) - so a near-IR cone preset would
+inherit the same honest caveat the UV presets already carry, extrapolated rather than
+measured, good for the overall colour-shift effect and not for fine detail.
+
+The one way to genuinely improve *either* end, rather than just widen the same guess,
+is to accept real UV or near-IR photographs as additional input - both are established
+hobbyist/scientific photography techniques (modified cameras, UV-pass or ~720nm+
+IR-pass filters). `ReflectanceModel`'s KKT solve is already built around "whatever
+real channel measurements you give me, plus a smoothness prior for the rest" - a
+fourth measured channel would slot in as another real row in the `A r = b` constraint
+system, displacing extrapolation with actual data in exactly the wavelength band that
+currently has to be held flat. That's a real accuracy upgrade, and it wouldn't require
+touching the cone/catch/display-mapping machinery at all - only the input-loading and
+reflectance-fitting stages.
+
+**Thermal "IR vision" (pit vipers, boas, pythons, vampire bats) is not the same thing,
+and can't be added to this pipeline the same way.** Pit organs don't work like eyes at
+all - they're a separate sense detecting an object's own emitted thermal radiation,
+independent of illumination or surface reflectance entirely. There is no reflectance
+spectrum to reconstruct: two objects that are visually identical (same colour, same
+material) but at different temperatures look completely different to a pit organ, and
+a warm object glows to it in total darkness. Nothing in an ordinary colour photo - or
+even a real UV/IR *reflectance* photo - carries this information, so extending
+`ReflectanceModel` or the cone-catch machinery cannot simulate it; doing so would mean
+fabricating a temperature from pixel colour (e.g. "assume warm-blooded subjects are
+body temperature"), which is exactly the kind of invented detail this project has
+deliberately avoided elsewhere (see the UV-extrapolation and iridescence caveats).
+The only honest way to support this would be a distinct feature that takes an actual
+thermal/FLIR photo as input and false-colours it by temperature directly - a
+legitimate and much simpler pipeline in its own right, but architecturally unrelated
+to cone catches, reflectance, or anything else in this document; it would not belong
+in `VisionModel` alongside the cone-based presets.
+
 ### 5. Cone catches (`core/simulate.py`)
 
 Given a reflectance spectrum `r(λ)`, illuminant `E(λ)`, and a cone's sensitivity
@@ -321,3 +372,12 @@ preset-count-agnostic (`test_simulate.py` and `test_presets.py` are parametrised
   flat photo simply cannot contradict. Simulating iridescence would require input data
   this app doesn't take today (e.g. multiple photos of the same subject from different
   angles/lighting), not just a different colour transform.
+- No near-IR cone support (e.g. goldfish, ~750nm) yet - straightforward to add, same
+  approach as the existing UV cone, just extending the wavelength range in the other
+  direction. Accepting real UV/near-IR photographs as extra input channels (rather
+  than only ever extrapolating from visible RGB) would be a genuine accuracy upgrade
+  for both ends of the spectrum. See section 4b.
+- Thermal/pit-organ-style "infrared vision" (pit vipers, vampire bats) is a distinct,
+  not-yet-built feature, not an extension of the cone-vision pipeline - it senses
+  emitted heat, not reflected light, so it would need actual thermal-camera input and
+  a separate, much simpler false-colour-by-temperature mode. See section 4b.
