@@ -49,6 +49,17 @@ All notable changes to this project are recorded here. Format loosely follows
     passthrough is unaffected by the contrast/saturation flags, and explicitly opts
     out of its own passthrough when "Maximize contrast" is selected (since showing
     something other than the unmodified photo is the whole point of that mode).
+  - See ARCHITECTURE.md section 7b for the full write-up, including the honest
+    caveat on what the novelty overlay's residual signal does and doesn't represent.
+- **Numeric cone-peak entry** (`ConePeakSpinRow`): a row of spin boxes next to the
+  spectrum bar for typing an exact wavelength per cone (e.g. to match a citation
+  precisely) rather than only ever eyeballing a drag. Kept in sync with the
+  draggable pins in both directions - editing either one updates the other and marks
+  the model "custom" the same way dragging a pin already did.
+- GUI smoke tests for all of the above: the display-mode dropdown, the novelty
+  overlay's pane-title/legend toggle, the saturation slider's label, and the
+  spin-row/spectrum-bar two-way sync (including resizing when the cone count
+  changes).
 
 ### Fixed
 

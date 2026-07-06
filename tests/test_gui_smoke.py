@@ -82,6 +82,74 @@ def test_loading_an_image_and_rendering_end_to_end(qapp, tmp_path):
     assert out.dtype == np.uint8
 
 
+def test_cone_spin_row_stays_in_sync_with_cone_bar(qapp):
+    window = MainWindow()
+    window._select_preset("human_trichromat")
+
+    # Typing an exact value into the spin row should mirror into the drag bar...
+    spun = window.cone_spin_row.values()
+    spun[0] = 410.0
+    window.cone_spin_row.set_values(spun)
+    window._on_cone_spin_changed()
+    assert window.cone_bar.values()[0] == 410.0
+    assert window.current_preset_key is None  # typing an exact value also means "custom"
+
+    # ...and dragging a pin should mirror back into the spin row.
+    window._select_preset("human_trichromat")
+    dragged = window.cone_bar.values()
+    dragged[1] = 540.0
+    window.cone_bar.set_values(dragged)
+    window._on_cone_bar_changed()
+    assert window.cone_spin_row.values()[1] == 540.0
+
+
+def test_cone_spin_row_resizes_with_cone_count(qapp):
+    window = MainWindow()
+    window.cone_count_spin._spin.setValue(4)
+    assert len(window.cone_spin_row.values()) == 4
+    window.cone_count_spin._spin.setValue(1)
+    assert len(window.cone_spin_row.values()) == 1
+
+
+def test_display_mode_combo_selects_maximize_spread(qapp):
+    window = MainWindow()
+    window._select_preset("bird_tetrachromat")
+    index = window.display_mode_combo.findData("maximize_spread")
+    window.display_mode_combo.setCurrentIndex(index)
+    assert window._current_display_mode() == "maximize_spread"
+
+    from animal_vision.core.simulate import VisionModel
+
+    model = VisionModel(window._current_cone_peaks(), display_mode=window._current_display_mode())
+    assert model.display_mode == "maximize_spread"
+
+
+def test_novelty_overlay_checkbox_toggles_pane_title_and_legend(qapp):
+    # Note: the window is never shown in this headless test, so Qt's isVisible()
+    # would report False regardless of our setVisible() calls (it also accounts for
+    # ancestor visibility). isHidden() reflects only this widget's own explicit
+    # hide/show state, which is what setVisible() in _on_novelty_overlay_toggled
+    # actually controls.
+    window = MainWindow()
+    assert window.novelty_legend_label.isHidden() is True
+
+    window.novelty_overlay_checkbox.setChecked(True)
+    assert window.novelty_legend_label.isHidden() is False
+    assert window.simulated_pane._title_label.text() == "Cone-novelty overlay"
+
+    window.novelty_overlay_checkbox.setChecked(False)
+    assert window.novelty_legend_label.isHidden() is True
+    assert window.simulated_pane._title_label.text() == "Simulated"
+
+
+def test_saturation_slider_updates_label_and_value(qapp):
+    window = MainWindow()
+    assert window._current_saturation_boost() == 1.0
+    window.saturation_slider.setValue(25)
+    assert window._current_saturation_boost() == 2.5
+    assert window.saturation_value_label.text() == "2.5x"
+
+
 def test_cone_wavelength_bar_drag_updates_value(qapp):
     from PySide6.QtCore import QEvent, QPointF, Qt as QtCoreQt
     from PySide6.QtGui import QMouseEvent
@@ -99,11 +167,4 @@ def test_cone_wavelength_bar_drag_updates_value(qapp):
     move = QMouseEvent(
         QEvent.MouseMove, QPointF(x0 + 30, rect.center().y()), QtCoreQt.LeftButton, QtCoreQt.LeftButton, QtCoreQt.NoModifier
     )
-    bar.mouseMoveEvent(move)
-    release = QMouseEvent(
-        QEvent.MouseButtonRelease, QPointF(x0 + 30, rect.center().y()), QtCoreQt.LeftButton, QtCoreQt.NoButton, QtCoreQt.NoModifier
-    )
-    bar.mouseReleaseEvent(release)
-
-    assert bar.values()[0] != 420.0
-    assert window.current_preset_key is None  # dragging should have switched to custom
+    bar

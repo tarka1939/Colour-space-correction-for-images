@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -40,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from animal_vision.core.presets import DEFAULT_PRESET_KEY, MAX_CUSTOM_CONES, MIN_CUSTOM_CONES, PRESETS
 from animal_vision.core.simulate import VisionModel
-from animal_vision.gui.widgets import ConeCountSpinBox, ConeWavelengthBar, ImagePane
+from animal_vision.gui.widgets import ConeCountSpinBox, ConePeakSpinRow, ConeWavelengthBar, ImagePane
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLES_DIR = os.path.join(REPO_ROOT, "assets", "samples")
@@ -153,6 +154,52 @@ class MainWindow(QMainWindow):
         self.auto_exposure_checkbox.setChecked(True)
         self.auto_exposure_checkbox.toggled.connect(self._schedule_preview_update)
         options_layout.addWidget(self.auto_exposure_checkbox)
+
+        # -- Display mode: faithful colour (default) vs maximize-spread. The latter
+        # matters most for cone counts above 3 (tetrachromats), where the faithful fit
+        # has more than enough catches to reconstruct the original almost exactly,
+        # which tends to make the extra cone's influence invisible - see
+        # `_fit_pca_display_weights` in core/simulate.py.
+        display_mode_row = QHBoxLayout()
+        display_mode_row.addWidget(QLabel("Display mode:"))
+        self.display_mode_combo = QComboBox()
+        self.display_mode_combo.addItem("Faithful colour", userData="faithful")
+        self.display_mode_combo.addItem("Maximize contrast", userData="maximize_spread")
+        self.display_mode_combo.currentIndexChanged.connect(self._schedule_preview_update)
+        display_mode_row.addWidget(self.display_mode_combo, stretch=1)
+        options_layout.addLayout(display_mode_row)
+
+        self.contrast_stretch_checkbox = QCheckBox("Independent per-channel contrast stretch")
+        self.contrast_stretch_checkbox.toggled.connect(self._schedule_preview_update)
+        options_layout.addWidget(self.contrast_stretch_checkbox)
+
+        saturation_row = QHBoxLayout()
+        saturation_row.addWidget(QLabel("Saturation boost:"))
+        self.saturation_slider = QSlider(Qt.Horizontal)
+        self.saturation_slider.setMinimum(10)  # 1.0x
+        self.saturation_slider.setMaximum(40)  # 4.0x
+        self.saturation_slider.setValue(10)
+        self.saturation_slider.valueChanged.connect(self._on_saturation_slider_changed)
+        self.saturation_value_label = QLabel("1.0x")
+        self.saturation_value_label.setFixedWidth(36)
+        saturation_row.addWidget(self.saturation_slider, stretch=1)
+        saturation_row.addWidget(self.saturation_value_label)
+        options_layout.addLayout(saturation_row)
+
+        self.novelty_overlay_checkbox = QCheckBox("Show cone-novelty overlay instead of simulated image")
+        self.novelty_overlay_checkbox.toggled.connect(self._on_novelty_overlay_toggled)
+        options_layout.addWidget(self.novelty_overlay_checkbox)
+
+        self.novelty_legend_label = QLabel(
+            "Amber = this cone set reads higher than a human trichromat would predict; "
+            "violet = lower. Deliberately exaggerated (±2.5σ) to be visible at all - "
+            "see Help > About for the important caveat on what this does and doesn't mean."
+        )
+        self.novelty_legend_label.setWordWrap(True)
+        self.novelty_legend_label.setStyleSheet("color: #444; font-size: 10px;")
+        self.novelty_legend_label.setVisible(False)
+        options_layout.addWidget(self.novelty_legend_label)
+
         left_layout.addWidget(options_group)
 
         # -- Image source ---------------------------------------------------------
@@ -188,11 +235,16 @@ class MainWindow(QMainWindow):
         splitter.setSizes([1, 1])
         right_layout.addWidget(splitter, stretch=1)
 
-        cone_bar_group = QGroupBox("Cone peak wavelengths - drag a pin to move that cone")
+        cone_bar_group = QGroupBox("Cone peak wavelengths - drag a pin or type an exact value")
         cone_bar_layout = QVBoxLayout(cone_bar_group)
         self.cone_bar = ConeWavelengthBar([420.0, 530.0, 560.0])
         self.cone_bar.valuesChanged.connect(self._on_cone_bar_changed)
         cone_bar_layout.addWidget(self.cone_bar)
+
+        self.cone_spin_row = ConePeakSpinRow(self.cone_bar.values())
+        self.cone_spin_row.valuesChanged.connect(self._on_cone_spin_changed)
+        cone_bar_layout.addWidget(self.cone_spin_row)
+
         right_layout.addWidget(cone_bar_group)
 
         root_layout.addWidget(left_scroll)
@@ -221,6 +273,7 @@ class MainWindow(QMainWindow):
 
         self.cone_count_spin.set_value(min(len(preset.cone_peaks_nm), MAX_CUSTOM_CONES))
         self.cone_bar.set_values(list(preset.cone_peaks_nm))
+        self.cone_spin_row.set_values(list(preset.cone_peaks_nm))
         self.description_label.setText(f"{preset.description}\n\nSource: {preset.citation}")
         self._schedule_preview_update()
 
@@ -246,14 +299,26 @@ class MainWindow(QMainWindow):
         self._set_custom_combo_selection()
         self.description_label.setText("Custom vision model.")
         self.cone_bar.set_values(current)
+        self.cone_spin_row.set_values(current)
         self._schedule_preview_update()
 
     def _on_cone_bar_changed(self) -> None:
+        # Pin dragged: mirror the new values into the numeric spin boxes.
+        self.cone_spin_row.set_values(self.cone_bar.values())
+        self._mark_custom_if_needed()
+        self._schedule_preview_update()
+
+    def _on_cone_spin_changed(self) -> None:
+        # Numeric value typed: mirror the new values into the spectrum bar's pins.
+        self.cone_bar.set_values(self.cone_spin_row.values())
+        self._mark_custom_if_needed()
+        self._schedule_preview_update()
+
+    def _mark_custom_if_needed(self) -> None:
         if self.current_preset_key is not None:
             self.current_preset_key = None
             self._set_custom_combo_selection()
             self.description_label.setText("Custom vision model (adjusted from a preset).")
-        self._schedule_preview_update()
 
     def _set_custom_combo_selection(self) -> None:
         index = self.preset_combo.findData("custom")
@@ -263,6 +328,21 @@ class MainWindow(QMainWindow):
 
     def _current_cone_peaks(self) -> list[float]:
         return self.cone_bar.values()
+
+    def _current_display_mode(self) -> str:
+        return self.display_mode_combo.currentData()
+
+    def _current_saturation_boost(self) -> float:
+        return self.saturation_slider.value() / 10.0
+
+    def _on_saturation_slider_changed(self, value: int) -> None:
+        self.saturation_value_label.setText(f"{value / 10.0:.1f}x")
+        self._schedule_preview_update()
+
+    def _on_novelty_overlay_toggled(self, checked: bool) -> None:
+        self.novelty_legend_label.setVisible(checked)
+        self.simulated_pane.set_title("Cone-novelty overlay" if checked else "Simulated")
+        self._schedule_preview_update()
 
     # -- Image loading & rendering -------------------------------------------------
 
@@ -292,12 +372,19 @@ class MainWindow(QMainWindow):
         peaks = self._current_cone_peaks()
         if not peaks:
             return
-        model = VisionModel(peaks)
-        out = model.simulate_srgb_image(
-            self.preview_rgb,
-            auto_exposure=self.auto_exposure_checkbox.isChecked(),
-            quantize_bits=PREVIEW_QUANTIZE_BITS,
-        )
+        model = VisionModel(peaks, display_mode=self._current_display_mode())
+        if self.novelty_overlay_checkbox.isChecked():
+            out = model.simulate_novelty_overlay_srgb_image(
+                self.preview_rgb, quantize_bits=PREVIEW_QUANTIZE_BITS
+            )
+        else:
+            out = model.simulate_srgb_image(
+                self.preview_rgb,
+                auto_exposure=self.auto_exposure_checkbox.isChecked(),
+                quantize_bits=PREVIEW_QUANTIZE_BITS,
+                contrast_stretch=self.contrast_stretch_checkbox.isChecked(),
+                saturation_boost=self._current_saturation_boost(),
+            )
         self.simulated_pane.set_image(out)
         sorted_peaks = ", ".join(f"{p:.0f}nm" for p in sorted(peaks))
         baseline_note = " (unmodified - this is the reference view)" if model.is_human_baseline else ""
@@ -339,12 +426,19 @@ class MainWindow(QMainWindow):
         self.setCursor(Qt.WaitCursor)
         QApplication.processEvents()
         try:
-            model = VisionModel(self._current_cone_peaks())
-            out = model.simulate_srgb_image(
-                self.original_rgb,
-                auto_exposure=self.auto_exposure_checkbox.isChecked(),
-                quantize_bits=FULL_RENDER_QUANTIZE_BITS,
-            )
+            model = VisionModel(self._current_cone_peaks(), display_mode=self._current_display_mode())
+            if self.novelty_overlay_checkbox.isChecked():
+                out = model.simulate_novelty_overlay_srgb_image(
+                    self.original_rgb, quantize_bits=FULL_RENDER_QUANTIZE_BITS
+                )
+            else:
+                out = model.simulate_srgb_image(
+                    self.original_rgb,
+                    auto_exposure=self.auto_exposure_checkbox.isChecked(),
+                    quantize_bits=FULL_RENDER_QUANTIZE_BITS,
+                    contrast_stretch=self.contrast_stretch_checkbox.isChecked(),
+                    saturation_boost=self._current_saturation_boost(),
+                )
             Image.fromarray(out).save(path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Could not save image", str(exc))
@@ -368,6 +462,23 @@ class MainWindow(QMainWindow):
             "<p>The 'Human (normal trichromat)' baseline is shown unmodified - it "
             "represents the photo as a normal human already sees it. Every other preset "
             "is a genuine simulation relative to that baseline.</p>"
+            "<p><b>Making subtle differences easier to see:</b></p>"
+            "<ul>"
+            "<li><b>Display mode</b> - 'Maximize contrast' shows this cone set's own "
+            "response spread instead of trying to reconstruct the original photo's "
+            "colours; most useful for cone counts above 3, where 'Faithful colour' has "
+            "more than enough information to reconstruct the original almost exactly.</li>"
+            "<li><b>Contrast stretch / saturation boost</b> - cosmetic post-processing "
+            "that makes whatever colour variation is already present easier to see.</li>"
+            "<li><b>Cone-novelty overlay</b> - a false-colour heatmap of the part of this "
+            "cone set's response that an ordinary human trichromat's 3 cones can't "
+            "already predict. This is necessarily a small, mostly clipping-driven "
+            "signal, not measured extra spectral information - a photo never captured "
+            "real ultraviolet reflectance in the first place - but it is the closest "
+            "thing to 'what does the extra/shifted cone actually contribute' this app "
+            "can honestly compute, and this view exists to make that small signal "
+            "visible rather than silently invisible.</li>"
+            "</ul>"
             "<p>See ARCHITECTURE.md in the project repository for full details, citations, "
             "and the scientific caveats (this is an illustrative simulation, not a "
             "colorimetric measurement, especially for the ultraviolet-sensitive presets).</p>",

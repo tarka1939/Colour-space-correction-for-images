@@ -331,6 +331,92 @@ multiple cones) from looking artificially dark purely as a side effect of the
 3-channel folding above; it's a display convenience, not a physiological claim. The
 result is clipped to `[0, 1]`, gamma-encoded back to sRGB, and rounded to `uint8`.
 
+### 7b. Making a subtly different cone set easier to see
+
+The "faithful colour" fit in section 6 is, by design, optimised to reconstruct the
+*original photo* as well as this cone set's catches allow. That's exactly the right
+goal for cone sets with fewer than 3 cones (dichromats, achromats), where it produces
+genuine, meaningful colour confusion. But it has a side effect for cone sets with
+*more* information than a photo needs: a tetrachromat's 4th cone, or a cone shifted
+only slightly from human, turns out to be highly predictable from an ordinary human
+trichromat's 3 catches (measured on this app's own calibration grid: even the bird
+preset's most UV-shifted cone is ~99% predictable from the other three), because a
+photo only ever encodes 3 real numbers per pixel in the first place. The faithful fit
+uses that redundancy to reconstruct the original well, which is working as intended -
+but it also means the extra/shifted cone's own distinguishing contribution to the
+*display* ends up nearly invisible, not because that cone doesn't matter, but because
+the fit was never asked to show it.
+
+Three independent, off-by-default tools address "make that visible" without
+inventing information a photo doesn't contain - each is a display/legibility choice
+layered *after* the core cone-catch pipeline, not a change to what any vision model
+can or can't distinguish:
+
+**Display mode: "maximize spread" (`_fit_pca_display_weights`).** An alternative to
+the faithful-colour fit: instead of least-squares-fitting to reconstruct the original
+RGB, take the top `min(3, num_cones)` principal components of this cone set's *own*
+catch variance over the calibration grid and map those directly to display channels
+(for a single-cone model, the one component is broadcast to all 3 channels for true
+grayscale, rather than an arbitrary single-channel tint). This deliberately does not
+try to look like the original photo - it asks "of all the ways this cone set's catches
+actually vary, which directions vary the most, and what does displaying *those* look
+like?" instead. Not constrained to reproduce grey exactly (that guarantee is
+specifically a faithful-colour concern), so a per-channel offset centres the
+calibration grid's average colour at a usable mid-grey. Because showing something
+other than the unmodified photo is the entire point, `is_human_baseline` is forced to
+`False` under this mode even for the literal human cone peaks - the pixel-perfect
+passthrough (section 6b) only makes sense for "faithful colour". See
+`test_maximize_spread_mode_handles_every_cone_count` and
+`test_maximize_spread_mode_is_never_treated_as_baseline_passthrough`.
+
+**Cone-novelty overlay (`novelty_signal_from_linear_rgb`,
+`simulate_novelty_overlay_srgb_image`, `novelty_heatmap_rgb`).** The closest thing to
+"what does this cone actually contribute" this pipeline can honestly compute: fit a
+least-squares affine map predicting this model's own catches from a fixed
+human-trichromat reference's 3 catches, both over the same calibration grid
+(`_fit_residual_predictor`); the leftover residual, divided by its own standard
+deviation, is the "novelty signal" - in effect, "how far does this pixel's actual
+catch fall from what an ordinary human's colour vision would have predicted, in units
+of how much that residual normally varies." Displayed as a diverging false-colour
+heatmap (amber = higher than predicted, violet = lower, neutral grey = fully
+predictable) clipped at +/-2.5 standard deviations, since the underlying signal is
+small by construction and needs deliberate exaggeration to be legible as an image at
+all. **The honest caveat, stated plainly:** since an sRGB photo only ever encodes 3
+real numbers per pixel and the reflectance model is linear in those 3 numbers almost
+everywhere, this residual is necessarily small and is mostly driven by the
+reflectance solver's `[0, 1]` clipping nonlinearity on saturated colours (section 4),
+not by real, independently-measured ultraviolet (or other) reflectance a photo simply
+never captured - see section 4b for the fuller version of that limitation. This view
+exists to make an honestly-small signal *visible* rather than silently absorbed into
+a colour-faithful reconstruction, not to claim it represents measured extra spectral
+detail. It currently always visualises cone index 0 (the shortest-wavelength cone,
+which - because `cone_peaks_nm` is sorted ascending - is the most human-shifted cone
+in every bundled non-human preset except the pure dichromats, where all remaining
+cones are roughly human-normal to begin with); showing every cone's residual, or
+letting the user pick which one, would be a natural follow-up rather than a
+correctness issue. See `test_bird_tetrachromat_novelty_signal_is_small_but_present`
+and `test_human_baseline_has_no_novelty_signal` (nothing to compare the baseline
+against itself, so it returns a flat, uninformative signal rather than a spurious
+difference).
+
+**Independent per-channel contrast stretch / saturation boost
+(`stretch_contrast_per_channel`, `boost_saturation`).** Cheap, general-purpose
+post-processing applied after auto-exposure and before the final clip/gamma-encode.
+Unlike `_auto_exposure` (one shared, brighten-only gain across all 3 channels), the
+per-channel stretch gives each channel its own low/high percentile anchor stretched
+to fill `[0, 1]`, which can also reveal a subtle *tint* in the simulated output that a
+shared gain would leave invisible (it changes how much of the display range is used,
+not which colours are distinguishable). The saturation boost is a standard scale of
+each pixel's colour distance from its own luma (Rec. 709 weights, in linear light).
+
+All three are composable and off by default, so existing callers and the bundled
+tests see unchanged behaviour unless they opt in. The contrast-stretch and
+saturation-boost flags do not affect the human-baseline passthrough (a photo that's
+supposed to be shown completely unmodified shouldn't be cosmetically altered either -
+see `test_contrast_and_saturation_flags_do_not_affect_human_baseline_passthrough`),
+whereas "maximize spread" *does* disable that passthrough, per above, since showing
+something other than the original is the whole point of that specific mode.
+
 ## Performance: quantize-unique-colours, not a 3D LUT
 
 Interactive pin dragging needs the whole pipeline above to re-run fast. Rather than
@@ -381,3 +467,7 @@ preset-count-agnostic (`test_simulate.py` and `test_presets.py` are parametrised
   not-yet-built feature, not an extension of the cone-vision pipeline - it senses
   emitted heat, not reflected light, so it would need actual thermal-camera input and
   a separate, much simpler false-colour-by-temperature mode. See section 4b.
+- The cone-novelty overlay (section 7b) only ever visualises cone index 0's residual.
+  Letting the user pick which cone (or showing all of them, e.g. as separate tabs or a
+  small multiple) would be a natural follow-up, especially for models with more than
+  one meaningfully non-human cone.

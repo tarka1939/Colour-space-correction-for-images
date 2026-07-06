@@ -147,6 +147,107 @@ def test_near_degenerate_custom_cones_do_not_blow_up_display_weights():
     assert np.abs(near_degenerate._display_weights).max() < 20.0
 
 
+def test_human_baseline_has_no_novelty_signal():
+    # Nothing to compare the human baseline against itself, so its novelty signal
+    # (and overlay) should be a flat, uninformative zero/neutral-grey - never a
+    # spurious "look, a difference!" for the one preset that's supposed to be the
+    # fixed reference point.
+    model = VisionModel(list(PRESETS["human_trichromat"].cone_peaks_nm))
+    signal = model.novelty_signal_from_linear_rgb(np.random.default_rng(0).random((10, 3)))
+    assert np.allclose(signal, 0.0)
+
+    img = np.random.default_rng(0).integers(0, 256, size=(6, 6, 3), dtype=np.uint8)
+    overlay = model.simulate_novelty_overlay_srgb_image(img)
+    assert np.all(overlay == 128)
+
+
+def test_bird_tetrachromat_novelty_signal_is_small_but_present():
+    # This is the honest answer to "how different does the 4th cone's own
+    # contribution actually look": mostly predictable from an ordinary human
+    # trichromat, but not perfectly - see the module docstring and
+    # `novelty_signal_from_linear_rgb`'s docstring for why. A near-zero residual
+    # everywhere would mean the fit is (bug-ily) collapsing to nothing; an enormous
+    # one would mean the calibration/regression is broken.
+    model = VisionModel([371.0, 448.0, 502.0, 563.0])
+    colours = np.random.default_rng(1).random((300, 3))
+    signal = model.novelty_signal_from_linear_rgb(colours)
+    assert signal.shape == (300, 4)
+    assert 0.2 < signal.std() < 5.0
+
+
+def test_novelty_overlay_image_is_valid_and_varies():
+    model = VisionModel([371.0, 448.0, 502.0, 563.0])
+    img = np.random.default_rng(2).integers(0, 256, size=(16, 16, 3), dtype=np.uint8)
+    overlay = model.simulate_novelty_overlay_srgb_image(img, quantize_bits=None)
+    assert overlay.shape == img.shape
+    assert overlay.dtype == np.uint8
+    assert overlay.std() > 0  # not a flat image for a genuinely varied input
+
+    quantized = model.simulate_novelty_overlay_srgb_image(img, quantize_bits=6)
+    assert np.abs(overlay.astype(int) - quantized.astype(int)).mean() < 5.0
+
+
+def test_maximize_spread_display_mode_rejects_unknown_values():
+    with pytest.raises(ValueError):
+        VisionModel([420.0, 530.0, 560.0], display_mode="not_a_real_mode")
+
+
+def test_maximize_spread_mode_is_never_treated_as_baseline_passthrough():
+    # Even for the human preset's own cone peaks, asking for "maximize spread"
+    # explicitly opts out of the pixel-perfect passthrough - the whole point of this
+    # mode is to show something other than the original photo.
+    model = VisionModel(list(PRESETS["human_trichromat"].cone_peaks_nm), display_mode="maximize_spread")
+    assert model.is_human_baseline is False
+
+    img = np.random.default_rng(4).integers(0, 256, size=(6, 6, 3), dtype=np.uint8)
+    out = model.simulate_srgb_image(img, quantize_bits=None)
+    assert not np.array_equal(out, img)
+
+
+@pytest.mark.parametrize("num_cones", [1, 2, 3, 4])
+def test_maximize_spread_mode_handles_every_cone_count(num_cones):
+    peaks = list(np.linspace(400, 600, num_cones))
+    model = VisionModel(peaks, display_mode="maximize_spread")
+    img = np.random.default_rng(5).integers(0, 256, size=(8, 8, 3), dtype=np.uint8)
+    out = model.simulate_srgb_image(img, quantize_bits=None)
+    assert out.shape == img.shape
+    assert out.dtype == np.uint8
+    if num_cones == 1:
+        # A single meaningful axis should render as true grayscale (R == G == B),
+        # not an arbitrary tint on just one channel.
+        assert np.array_equal(out[..., 0], out[..., 1])
+        assert np.array_equal(out[..., 1], out[..., 2])
+
+
+def test_contrast_stretch_and_saturation_boost_change_output():
+    model = VisionModel([371.0, 448.0, 502.0, 563.0])
+    img = np.random.default_rng(6).integers(0, 256, size=(10, 10, 3), dtype=np.uint8)
+    plain = model.simulate_srgb_image(img, quantize_bits=None)
+    boosted = model.simulate_srgb_image(img, quantize_bits=None, contrast_stretch=True, saturation_boost=2.0)
+    assert not np.array_equal(plain, boosted)
+
+
+def test_contrast_and_saturation_flags_do_not_affect_human_baseline_passthrough():
+    # The baseline's whole point is "the original photo, unmodified" - cosmetic
+    # post-processing flags should not sneak in and break that guarantee.
+    model = VisionModel(list(PRESETS["human_trichromat"].cone_peaks_nm))
+    img = np.random.default_rng(6).integers(0, 256, size=(10, 10, 3), dtype=np.uint8)
+    out = model.simulate_srgb_image(img, contrast_stretch=True, saturation_boost=3.0)
+    assert np.array_equal(out, img)
+
+
+def test_simulate_image_convenience_function_accepts_new_options():
+    img = np.full((5, 5, 3), 100, dtype=np.uint8)
+    out = simulate_image(
+        img,
+        [371.0, 448.0, 502.0, 563.0],
+        contrast_stretch=True,
+        saturation_boost=1.5,
+        display_mode="maximize_spread",
+    )
+    assert out.shape == img.shape
+
+
 def test_colour_wheel_like_gradient_does_not_band_under_preview_quantisation():
     # Regression test for the reported bug: "there are now clear lines in what used
     # to be a gradient". A smooth radial hue gradient (a simplified stand-in for the

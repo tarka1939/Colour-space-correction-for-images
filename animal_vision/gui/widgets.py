@@ -206,6 +206,83 @@ class ConeWavelengthBar(QWidget):
         self.valuesChanged.emit()
 
 
+def cone_labels(n: int) -> list[str]:
+    """Label text for each cone in a custom vision model, by position (S/M/L, or
+    Cone N for larger counts). Shared between any widget that needs to name cones
+    consistently by their position in the peaks list.
+    """
+    if n == 1:
+        return ["Rod"]
+    if n <= 4:
+        return ["Cone " + s for s in ["S", "M", "L", "L2"][:n]]
+    return [f"Cone {i + 1}" for i in range(n)]
+
+
+class ConePeakSpinRow(QWidget):
+    """A row of small numeric spin boxes, one per cone peak wavelength.
+
+    This is a type-an-exact-value complement to dragging pins on `ConeWavelengthBar`,
+    not a replacement for it - both controls edit the same underlying peaks list and
+    are kept in sync by whoever owns them (see `MainWindow`). Useful when you want to
+    dial in a precise wavelength (e.g. matching a citation exactly) rather than
+    eyeballing a drag.
+    """
+
+    valuesChanged = Signal()
+
+    def __init__(self, initial_peaks_nm: list[float], parent: QWidget | None = None):
+        super().__init__(parent)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._spins: list[QSpinBox] = []
+        self.set_values(initial_peaks_nm)
+
+    def _rebuild(self, n: int) -> None:
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._spins = []
+
+        for label in cone_labels(n):
+            wrapper = QWidget()
+            column = QVBoxLayout(wrapper)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(1)
+
+            name_label = QLabel(label)
+            name_label.setAlignment(Qt.AlignCenter)
+            name_label.setStyleSheet("font-size: 10px; color: #666;")
+
+            spin = QSpinBox()
+            spin.setRange(WAVELENGTH_MIN, WAVELENGTH_MAX)
+            spin.setSuffix(" nm")
+            spin.valueChanged.connect(self._on_spin_changed)
+
+            column.addWidget(name_label)
+            column.addWidget(spin)
+            self._layout.addWidget(wrapper)
+            self._spins.append(spin)
+
+        self._layout.addStretch(1)
+
+    def values(self) -> list[float]:
+        return [float(spin.value()) for spin in self._spins]
+
+    def set_values(self, peaks_nm: list[float]) -> None:
+        if len(peaks_nm) != len(self._spins):
+            self._rebuild(len(peaks_nm))
+        for spin, peak in zip(self._spins, peaks_nm):
+            spin.blockSignals(True)
+            spin.setValue(int(round(peak)))
+            spin.blockSignals(False)
+
+    def _on_spin_changed(self, _value: int) -> None:
+        self.valuesChanged.emit()
+
+
 class ImagePane(QWidget):
     """A titled panel that displays a numpy image, scaled to fit while preserving aspect ratio."""
 
@@ -227,6 +304,9 @@ class ImagePane(QWidget):
         layout.addWidget(self._image_label, stretch=1)
 
         self._pixmap: QPixmap | None = None
+
+    def set_title(self, title: str) -> None:
+        self._title_label.setText(title)
 
     def set_image(self, array: np.ndarray | None) -> None:
         if array is None:
