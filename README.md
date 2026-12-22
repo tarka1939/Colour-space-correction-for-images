@@ -5,6 +5,14 @@ might see a photo, based on published cone photoreceptor sensitivities. Pick a b
 preset (dog, cat, honeybee, a tetrachromatic bird, several human colour-blindness types)
 or drag your own cone sliders to design a custom visual system from 1 to 4 cone types.
 
+## What it solves
+
+A photo shows a scene the way a typical human eye sees it. That makes it hard to picture
+what a colour-blind person, a dog or a bee sees in the same place. This app recomputes the
+photo from the cone sensitivities of the viewer you pick, so you can, for example, check
+whether a chart still reads for someone with deuteranopia or see why a red toy is hard for
+a dog to find in grass.
+
 (See ARCHITECTURE.md for how the simulation actually works, and this file's
 "How accurate is this?" section below for the honesty caveats.)
 
@@ -27,8 +35,15 @@ or drag your own cone sliders to design a custom visual system from 1 to 4 cone 
 Requires Python 3.9+.
 
 ```bash
+git clone https://github.com/tarka1939/Colour-space-correction-for-images.git
+cd Colour-space-correction-for-images
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+source .venv/bin/activate       # Linux / macOS
 pip install -r requirements.txt
 ```
+
+On a minimal Linux install, Qt also needs the EGL library: `sudo apt install libegl1`.
 
 ## Running the app
 
@@ -47,8 +62,12 @@ python -m pytest tests/ -q
 
 The colour-science engine (`animal_vision/core/`) has no GUI dependency and is covered
 by unit tests that don't require a display. The GUI tests use Qt's offscreen platform
-plugin and are automatically skipped if PySide6 (or a native dependency such as Linux's
-`libEGL`) isn't available in the environment.
+plugin, so they need no display either, but they do need PySide6 and, on Linux, `libEGL`.
+Without those, run only the engine tests:
+
+```bash
+python -m pytest tests/ -q --ignore=tests/test_gui_smoke.py
+```
 
 ## How it works (short version)
 
